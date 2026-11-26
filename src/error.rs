@@ -121,8 +121,6 @@ pub enum FormatError {
 /// A YAML feature that makes a target unsupported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YamlFeature {
-    /// A comment.
-    Comment,
     /// An anchor (`&name`).
     Anchor,
     /// An alias (`*name`).

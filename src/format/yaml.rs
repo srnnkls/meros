@@ -8,12 +8,15 @@ use super::{Document, Edit, Step};
 use crate::error::{FormatError, YamlFeature};
 use crate::value::Value;
 
-/// The document as a value; comments and duplicate keys make it unsupported, so it
-/// marks neither.
+/// The document as a value with the compound values holding a comment inside them;
+/// duplicate keys make it unsupported, so it marks none.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Document, FormatError> {
+    let root = read(bytes)?;
+    let mut commented = BTreeSet::new();
+    mark(&root, &mut Vec::new(), &mut commented);
     Ok(Document {
-        value: read(bytes)?.into_value(),
-        commented: BTreeSet::new(),
+        value: root.node.into_value(),
+        commented,
         duplicated: BTreeSet::new(),
     })
 }
@@ -27,7 +30,7 @@ pub(crate) fn edit<'a>(
         apply(&mut root, edit).ok_or(FormatError::UnfitEdit)?;
     }
     let mut text = String::new();
-    block(&mut text, &root, 0);
+    document(&mut text, &root);
     Ok(text.into_bytes())
 }
 
@@ -37,8 +40,8 @@ pub(crate) fn encodable(value: &Value) -> bool {
 
 /// A YAML node in document order, each scalar with the YAML text it is written as.
 enum Node {
-    Map(Vec<(Key, Node)>),
-    List(Vec<Node>),
+    Map(Vec<(Key, Entry)>),
+    List(Vec<Entry>),
     Scalar { value: Value, text: String },
 }
 
@@ -48,13 +51,31 @@ impl Node {
             Self::Map(members) => Value::Map(
                 members
                     .into_iter()
-                    .map(|(key, member)| (key.text, member.into_value()))
+                    .map(|(key, member)| (key.text, member.node.into_value()))
                     .collect(),
             ),
-            Self::List(elements) => {
-                Value::List(elements.into_iter().map(Self::into_value).collect())
-            }
+            Self::List(elements) => Value::List(
+                elements
+                    .into_iter()
+                    .map(|element| element.node.into_value())
+                    .collect(),
+            ),
             Self::Scalar { value, .. } => value,
+        }
+    }
+
+    fn children(&self) -> Vec<(Step, &Entry)> {
+        match self {
+            Self::Map(members) => members
+                .iter()
+                .map(|(key, member)| (Step::Key(key.text.clone()), member))
+                .collect(),
+            Self::List(elements) => elements
+                .iter()
+                .enumerate()
+                .map(|(index, element)| (Step::Index(index), element))
+                .collect(),
+            Self::Scalar { .. } => Vec::new(),
         }
     }
 
@@ -79,19 +100,84 @@ impl Key {
     }
 }
 
-/// The single document of `bytes`; an empty stream is an empty map.
-fn read(bytes: &[u8]) -> Result<Node, FormatError> {
+/// The document root, a map member or a list element, with the comments that go with it.
+struct Entry {
+    node: Node,
+    comments: Comments,
+}
+
+impl Entry {
+    fn new(node: Node) -> Self {
+        Self {
+            node,
+            comments: Comments::default(),
+        }
+    }
+}
+
+/// Comment lines above an entry, comments ending its first line, and comment lines below it.
+#[derive(Default)]
+struct Comments {
+    above: Vec<String>,
+    trailing: Vec<String>,
+    below: Vec<String>,
+}
+
+impl Comments {
+    fn is_empty(&self) -> bool {
+        self.above.is_empty() && self.trailing.is_empty() && self.below.is_empty()
+    }
+
+    fn into_lines(self) -> Vec<String> {
+        [self.above, self.trailing, self.below].concat()
+    }
+}
+
+/// The single document of `bytes` with its comments; an empty stream is an empty map.
+fn read(bytes: &[u8]) -> Result<Entry, FormatError> {
     let text = std::str::from_utf8(bytes).map_err(syntax)?;
     let mut reader = Reader {
         text,
         events: Parser::new_from_str(text),
         scalars: Vec::new(),
+        starts: Vec::new(),
     };
-    let root = reader.stream()?;
-    if reader.commented() {
-        return Err(FormatError::UnsupportedYaml(YamlFeature::Comment));
-    }
+    let mut root = Entry::new(reader.stream()?);
+    assign(&mut root, &mut reader.attach().into_iter());
     Ok(root)
+}
+
+/// Hands out `comments` to `entry` and the entries inside it in document order.
+fn assign(entry: &mut Entry, comments: &mut impl Iterator<Item = Comments>) {
+    entry.comments = comments.next().unwrap_or_default();
+    match &mut entry.node {
+        Node::Map(members) => {
+            for (_, member) in members {
+                assign(member, comments);
+            }
+        }
+        Node::List(elements) => {
+            for element in elements {
+                assign(element, comments);
+            }
+        }
+        Node::Scalar { .. } => {}
+    }
+}
+
+/// Whether `entry` holds a comment, marking each compound value at or below `at` that
+/// holds one inside it.
+fn mark(entry: &Entry, at: &mut Vec<Step>, commented: &mut BTreeSet<Vec<Step>>) -> bool {
+    let mut inside = false;
+    for (step, child) in entry.node.children() {
+        at.push(step);
+        inside |= mark(child, at, commented);
+        at.pop();
+    }
+    if inside {
+        commented.insert(at.clone());
+    }
+    inside || !entry.comments.is_empty()
 }
 
 fn syntax(error: impl Display) -> FormatError {
@@ -105,6 +191,8 @@ struct Reader<'input> {
     events: Parser<'input, StrInput<'input>>,
     /// Character ranges of scalar content, where a `#` starts no comment.
     scalars: Vec<Range<usize>>,
+    /// The character position where each entry starts, in document order.
+    starts: Vec<usize>,
 }
 
 impl<'input> Reader<'input> {
@@ -118,9 +206,13 @@ impl<'input> Reader<'input> {
     fn stream(&mut self) -> Result<Node, FormatError> {
         self.next()?;
         let root = match self.next()?.0 {
-            Event::StreamEnd => return Ok(Node::Map(Vec::new())),
+            Event::StreamEnd => {
+                self.starts.push(0);
+                return Ok(Node::Map(Vec::new()));
+            }
             Event::DocumentStart(_) => {
                 let (event, span) = self.next()?;
+                self.starts.push(span.start.index());
                 self.node(event, span)?
             }
             event => return Err(syntax(format_args!("unexpected {event:?}"))),
@@ -149,7 +241,10 @@ impl<'input> Reader<'input> {
                 loop {
                     match self.next()? {
                         (Event::SequenceEnd, _) => return Ok(Node::List(elements)),
-                        (event, span) => elements.push(self.node(event, span)?),
+                        (event, span) => {
+                            self.starts.push(span.start.index());
+                            elements.push(Entry::new(self.node(event, span)?));
+                        }
                     }
                 }
             }
@@ -163,6 +258,7 @@ impl<'input> Reader<'input> {
                         (Event::MappingEnd, _) => return Ok(Node::Map(members)),
                         (Event::Scalar(key, style, anchor, tag), span) => {
                             bare(anchor, tag.as_deref())?;
+                            self.starts.push(span.start.index());
                             self.cover(span, style);
                             Key {
                                 text: key.into_owned(),
@@ -185,7 +281,7 @@ impl<'input> Reader<'input> {
                         return Err(FormatError::UnsupportedYaml(YamlFeature::DuplicateKey));
                     }
                     let (event, span) = self.next()?;
-                    members.push((key, self.node(event, span)?));
+                    members.push((key, Entry::new(self.node(event, span)?)));
                 }
             }
             Event::Alias(_) => Err(FormatError::UnsupportedYaml(YamlFeature::Alias)),
@@ -193,26 +289,87 @@ impl<'input> Reader<'input> {
         }
     }
 
-    /// Records a scalar's content; a block scalar's header line may end in a comment.
+    /// Records a scalar's content; a block scalar's header line and the rest of a quoted
+    /// scalar's last line may end in a comment.
     fn cover(&mut self, span: Span, style: ScalarStyle) {
         let mut start = span.start.index();
-        if matches!(style, ScalarStyle::Literal | ScalarStyle::Folded) {
-            start += self
-                .text
-                .chars()
-                .skip(start)
-                .position(|char| char == '\n')
-                .unwrap_or_default();
+        let mut end = span.end.index();
+        match style {
+            ScalarStyle::Literal | ScalarStyle::Folded => {
+                start += self
+                    .text
+                    .chars()
+                    .skip(start)
+                    .position(|char| char == '\n')
+                    .unwrap_or_default();
+            }
+            ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted => {
+                let quote = if style == ScalarStyle::SingleQuoted {
+                    '\''
+                } else {
+                    '"'
+                };
+                let mut chars = self.text.chars().enumerate().skip(start + 1).peekable();
+                while let Some((index, char)) = chars.next() {
+                    if quote == '"' && char == '\\' {
+                        chars.next();
+                    } else if char == quote {
+                        if quote == '\'' && chars.next_if(|(_, next)| *next == '\'').is_some() {
+                            continue;
+                        }
+                        end = index + 1;
+                        break;
+                    }
+                }
+            }
+            ScalarStyle::Plain => {}
         }
-        self.scalars.push(start..span.end.index());
+        self.scalars.push(start..end);
     }
 
-    /// Whether a `#` lies outside every scalar, where only a comment can hold it once
-    /// anchors, aliases and tags are refused.
-    fn commented(&self) -> bool {
-        self.text.chars().enumerate().any(|(index, char)| {
-            char == '#' && !self.scalars.iter().any(|scalar| scalar.contains(&index))
-        })
+    /// Each entry's comments: a comment alone on its line goes above the next entry, any
+    /// other trails the entry before it; comments after the last entry go below the root.
+    fn attach(&self) -> Vec<Comments> {
+        let mut comments: Vec<Comments> = self.starts.iter().map(|_| Comments::default()).collect();
+        for (position, alone, text) in self.comments() {
+            let trailed = self
+                .starts
+                .iter()
+                .rposition(|start| *start < position)
+                .filter(|_| !alone);
+            let above = self.starts.iter().position(|start| *start >= position);
+            match (trailed, above) {
+                (Some(entry), _) => comments[entry].trailing.push(text),
+                (None, Some(entry)) => comments[entry].above.push(text),
+                (None, None) => comments[0].below.push(text),
+            }
+        }
+        comments
+    }
+
+    /// Each comment's position, whether it stands alone on its line, and its text: a `#`
+    /// outside every scalar starts one, as anchors, aliases and tags are refused.
+    fn comments(&self) -> Vec<(usize, bool, String)> {
+        let mut comments = Vec::new();
+        let mut alone = true;
+        let mut chars = self.text.chars().enumerate();
+        while let Some((index, char)) = chars.next() {
+            match char {
+                '\n' => alone = true,
+                '#' if !self.scalars.iter().any(|scalar| scalar.contains(&index)) => {
+                    let text: String = chars
+                        .by_ref()
+                        .map(|(_, char)| char)
+                        .take_while(|char| *char != '\n')
+                        .collect();
+                    comments.push((index, alone, format!("#{}", text.trim_end())));
+                    alone = true;
+                }
+                char if !char.is_whitespace() => alone = false,
+                _ => {}
+            }
+        }
+        comments
     }
 }
 
@@ -296,10 +453,15 @@ fn encode(value: &Value) -> Option<Node> {
         Value::Map(members) => Node::Map(
             members
                 .iter()
-                .map(|(key, member)| Some((Key::new(key.clone()), encode(member)?)))
+                .map(|(key, member)| Some((Key::new(key.clone()), Entry::new(encode(member)?))))
                 .collect::<Option<_>>()?,
         ),
-        Value::List(elements) => Node::List(elements.iter().map(encode).collect::<Option<_>>()?),
+        Value::List(elements) => Node::List(
+            elements
+                .iter()
+                .map(|element| encode(element).map(Entry::new))
+                .collect::<Option<_>>()?,
+        ),
         scalar => Node::Scalar {
             text: render(scalar)?,
             value: scalar.clone(),
@@ -359,12 +521,42 @@ fn string(text: &str) -> String {
     quoted
 }
 
+/// Writes the document with its comments, each line ending in a newline.
+fn document(out: &mut String, root: &Entry) {
+    lines(out, &root.comments.above, 0);
+    if root.node.is_block() {
+        lines(out, &root.comments.trailing, 0);
+        block(out, &root.node, 0);
+    } else {
+        out.push_str(inline(&root.node));
+        trail(out, &root.comments);
+        out.push('\n');
+    }
+    lines(out, &root.comments.below, 0);
+}
+
+fn lines(out: &mut String, comments: &[String], indent: usize) {
+    for comment in comments {
+        out.push_str(&" ".repeat(indent));
+        out.push_str(comment);
+        out.push('\n');
+    }
+}
+
+fn trail(out: &mut String, comments: &Comments) {
+    for comment in &comments.trailing {
+        out.push(' ');
+        out.push_str(comment);
+    }
+}
+
 /// Writes `node` in block style at `indent`, each line ending in a newline.
 fn block(out: &mut String, node: &Node, indent: usize) {
     let pad = " ".repeat(indent);
     match node {
         Node::Map(members) if node.is_block() => {
             for (key, member) in members {
+                lines(out, &member.comments.above, indent);
                 out.push_str(&pad);
                 if key.plain {
                     out.push_str(&key.text);
@@ -372,28 +564,43 @@ fn block(out: &mut String, node: &Node, indent: usize) {
                     out.push_str(&string(&key.text));
                 }
                 out.push(':');
-                if member.is_block() {
+                if member.node.is_block() {
+                    trail(out, &member.comments);
                     out.push('\n');
-                    block(out, member, indent + 2);
+                    block(out, &member.node, indent + 2);
                 } else {
                     out.push(' ');
-                    out.push_str(inline(member));
+                    out.push_str(inline(&member.node));
+                    trail(out, &member.comments);
                     out.push('\n');
                 }
+                lines(out, &member.comments.below, indent);
             }
         }
         Node::List(elements) if node.is_block() => {
             for element in elements {
+                lines(out, &element.comments.above, indent);
                 out.push_str(&pad);
-                out.push_str("- ");
-                if element.is_block() {
+                out.push('-');
+                if element.node.is_block() {
                     let mut nested = String::new();
-                    block(&mut nested, element, indent + 2);
-                    out.push_str(&nested[indent + 2..]);
+                    block(&mut nested, &element.node, indent + 2);
+                    let first = &nested[indent + 2..];
+                    if element.comments.trailing.is_empty() && !first.starts_with('#') {
+                        out.push(' ');
+                        out.push_str(first);
+                    } else {
+                        trail(out, &element.comments);
+                        out.push('\n');
+                        out.push_str(&nested);
+                    }
                 } else {
-                    out.push_str(inline(element));
+                    out.push(' ');
+                    out.push_str(inline(&element.node));
+                    trail(out, &element.comments);
                     out.push('\n');
                 }
+                lines(out, &element.comments.below, indent);
             }
         }
         _ => {
@@ -413,9 +620,9 @@ fn inline(node: &Node) -> &str {
     }
 }
 
-fn apply(root: &mut Node, edit: &Edit) -> Option<()> {
+fn apply(root: &mut Entry, edit: &Edit) -> Option<()> {
     match edit {
-        Edit::Replace { at, value } => *locate(root, at)? = encode(value)?,
+        Edit::Replace { at, value } => locate(root, at)?.node = encode(value)?,
         Edit::Create { at, value } => create(root, at, encode(value)?)?,
         Edit::Remove { at } => remove(root, at)?,
     }
@@ -423,14 +630,14 @@ fn apply(root: &mut Node, edit: &Edit) -> Option<()> {
 }
 
 /// Appends `value` at the end of its parent, creating missing parents around it.
-fn create(root: &mut Node, at: &[Step], value: Node) -> Option<()> {
+fn create(root: &mut Entry, at: &[Step], value: Node) -> Option<()> {
     let (last, parents) = at.split_last()?;
-    let mut parent = root;
+    let mut parent = &mut root.node;
     for (depth, step) in parents.iter().enumerate() {
         if child(parent, step).is_none() {
             return append(parent, step, nest(&at[depth + 1..], value));
         }
-        parent = child(parent, step)?;
+        parent = &mut child(parent, step)?.node;
     }
     if matches!(last, Step::Key(_)) && child(parent, last).is_some() {
         return None;
@@ -441,40 +648,57 @@ fn create(root: &mut Node, at: &[Step], value: Node) -> Option<()> {
 /// `value` inside the containers that the steps `below` it lead through.
 fn nest(below: &[Step], value: Node) -> Node {
     below.iter().rev().fold(value, |inner, step| match step {
-        Step::Key(key) => Node::Map(vec![(Key::new(key.clone()), inner)]),
-        Step::Index(_) => Node::List(vec![inner]),
+        Step::Key(key) => Node::Map(vec![(Key::new(key.clone()), Entry::new(inner))]),
+        Step::Index(_) => Node::List(vec![Entry::new(inner)]),
     })
 }
 
 fn append(parent: &mut Node, step: &Step, value: Node) -> Option<()> {
     match (parent, step) {
-        (Node::Map(members), Step::Key(key)) => members.push((Key::new(key.clone()), value)),
-        (Node::List(elements), Step::Index(_)) => elements.push(value),
+        (Node::Map(members), Step::Key(key)) => {
+            members.push((Key::new(key.clone()), Entry::new(value)));
+        }
+        (Node::List(elements), Step::Index(_)) => elements.push(Entry::new(value)),
         _ => return None,
     }
     Some(())
 }
 
-fn remove(root: &mut Node, at: &[Step]) -> Option<()> {
+/// Removes the entry at `at`, moving its comments above the next sibling, else below the
+/// previous sibling, else below the parent.
+fn remove(root: &mut Entry, at: &[Step]) -> Option<()> {
     let (last, parents) = at.split_last()?;
-    match (locate(root, parents)?, last) {
+    let Entry { node, comments } = locate(root, parents)?;
+    let (removed, position, mut siblings): (Entry, usize, Vec<&mut Entry>) = match (node, last) {
         (Node::Map(members), Step::Key(key)) => {
             let position = members.iter().position(|(name, _)| name.text == *key)?;
-            members.remove(position);
+            let removed = members.remove(position).1;
+            let siblings = members.iter_mut().map(|(_, member)| member).collect();
+            (removed, position, siblings)
         }
         (Node::List(elements), Step::Index(index)) if *index < elements.len() => {
-            elements.remove(*index);
+            let removed = elements.remove(*index);
+            (removed, *index, elements.iter_mut().collect())
         }
         _ => return None,
+    };
+    let moved = removed.comments.into_lines();
+    if let Some(next) = siblings.get_mut(position) {
+        next.comments.above.splice(0..0, moved);
+    } else if let Some(previous) = siblings.last_mut() {
+        previous.comments.below.extend(moved);
+    } else {
+        comments.below.splice(0..0, moved);
     }
     Some(())
 }
 
-fn locate<'a>(root: &'a mut Node, at: &[Step]) -> Option<&'a mut Node> {
-    at.iter().try_fold(root, |node, step| child(node, step))
+fn locate<'a>(root: &'a mut Entry, at: &[Step]) -> Option<&'a mut Entry> {
+    at.iter()
+        .try_fold(root, |entry, step| child(&mut entry.node, step))
 }
 
-fn child<'a>(node: &'a mut Node, step: &Step) -> Option<&'a mut Node> {
+fn child<'a>(node: &'a mut Node, step: &Step) -> Option<&'a mut Entry> {
     match (node, step) {
         (Node::Map(members), Step::Key(key)) => members
             .iter_mut()
@@ -529,22 +753,24 @@ mod tests {
     }
 
     #[test]
-    fn parse_refuses_comments_anchors_aliases_tags_duplicate_keys_and_multiple_documents() {
+    fn parse_refuses_anchors_aliases_tags_duplicate_keys_and_multiple_documents() {
         for (source, feature) in [
-            ("# leading\na: 1\n", YamlFeature::Comment),
-            ("a: 1 # trailing\n", YamlFeature::Comment),
-            ("a:\n  - 1\n  # between\n  - 2\n", YamlFeature::Comment),
-            ("a: {b: 1, # inside\n  c: 2}\n", YamlFeature::Comment),
-            ("a: 1\n# last\n", YamlFeature::Comment),
             ("a: &x 1\n", YamlFeature::Anchor),
+            ("# note\na: &x 1 # here\n", YamlFeature::Anchor),
             ("a: &x\n  b: 1\n", YamlFeature::Anchor),
             ("a: !!str 1\n", YamlFeature::Tag),
             ("a: !local x\n", YamlFeature::Tag),
             ("a: !!map\n  b: 1\n", YamlFeature::Tag),
+            ("# note\na: !!str 1 # here\n", YamlFeature::Tag),
             ("a: 1\na: 2\n", YamlFeature::DuplicateKey),
+            ("a: 1 # first\n# between\na: 2\n", YamlFeature::DuplicateKey),
             ("a: 1\n\"a\": 1\n", YamlFeature::DuplicateKey),
             ("o:\n  - {k: 1, k: 2}\n", YamlFeature::DuplicateKey),
             ("a: 1\n---\nb: 2\n", YamlFeature::MultipleDocuments),
+            (
+                "# one\na: 1\n---\n# two\nb: 2\n",
+                YamlFeature::MultipleDocuments,
+            ),
             (
                 "---\na: 1\n...\n---\na: 1\n",
                 YamlFeature::MultipleDocuments,
@@ -570,14 +796,6 @@ mod tests {
             format::parse(Format::Yaml, b"a: [1\n"),
             Err(FormatError::Syntax { .. })
         ));
-        assert_eq!(
-            format::edit(
-                Format::Yaml,
-                b"a: 1 # mine\n",
-                &[Edit::Remove { at: at(&["a"]) }],
-            ),
-            Err(FormatError::UnsupportedYaml(YamlFeature::Comment)),
-        );
 
         let lookalikes = format::parse(
             Format::Yaml,
@@ -603,6 +821,62 @@ literal: |
         );
         assert!(lookalikes.commented.is_empty());
         assert!(lookalikes.duplicated.is_empty());
+    }
+
+    #[test]
+    fn parse_reads_commented_documents_marking_compound_values_holding_a_comment() {
+        let document = format::parse(
+            Format::Yaml,
+            br"# leading
+title: x # trailing
+args:
+  - a # pinned
+  - b
+server:
+  # about on
+  on: true
+# above quiet
+quiet:
+  - 1
+  - 2
+plain:
+  off: false
+flow: [1, # inside
+  2]
+# last
+",
+        )
+        .unwrap();
+        assert_eq!(
+            document.value,
+            map([
+                ("title", text("x")),
+                ("args", Value::List(vec![text("a"), text("b")])),
+                ("server", map([("on", Value::Boolean(true))])),
+                (
+                    "quiet",
+                    Value::List(vec![Value::Integer(1), Value::Integer(2)])
+                ),
+                ("plain", map([("off", Value::Boolean(false))])),
+                (
+                    "flow",
+                    Value::List(vec![Value::Integer(1), Value::Integer(2)])
+                ),
+            ]),
+        );
+        for commented in [at(&["args"]), at(&["server"]), at(&["flow"])] {
+            assert!(
+                document.commented.contains(&commented),
+                "{commented:?} holds a comment inside",
+            );
+        }
+        for quiet in [at(&["title"]), at(&["quiet"]), at(&["plain"])] {
+            assert!(
+                !document.commented.contains(&quiet),
+                "{quiet:?} holds no comment inside",
+            );
+        }
+        assert!(document.duplicated.is_empty());
     }
 
     #[test]
@@ -839,6 +1113,28 @@ hollow:
             ),
             "404: x\n0x1A: \"y\"\n~: z\ntrue: w\nresponses:\n  404: missing\n  \"500\": failed\n",
         );
+    }
+
+    #[test]
+    fn edit_keeps_comments_trailing_quoted_scalars() {
+        let created = [Edit::Create {
+            at: at(&["zz"]),
+            value: text("new"),
+        }];
+        for (source, expected) in [
+            ("b: \"q\" # y\n", "b: q # y\nzz: new\n"),
+            ("b: 'q' # y\n", "b: q # y\nzz: new\n"),
+            ("l:\n  - \"q\" # y\n", "l:\n  - q # y\nzz: new\n"),
+            (
+                "b: \"a # \\\" b\" # y\n",
+                "b: \"a # \\\" b\" # y\nzz: new\n",
+            ),
+            ("b: 'it''s # x' # y\n", "b: \"it's # x\" # y\nzz: new\n"),
+        ] {
+            assert_eq!(edited(source, &created), expected, "{source:?}");
+        }
+        let document = format::parse(Format::Yaml, b"l:\n  - \"q\" # y\n").unwrap();
+        assert!(document.commented.contains(&at(&["l"])));
     }
 
     #[test]

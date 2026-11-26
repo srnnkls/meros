@@ -106,6 +106,10 @@ fn toml(file: &std::path::Path, declaration: Declaration, record: Record) -> Tar
     target(file, Format::Toml, Schema::default(), declaration, record)
 }
 
+fn yaml(file: &std::path::Path, declaration: Declaration, record: Record) -> Target {
+    target(file, Format::Yaml, Schema::default(), declaration, record)
+}
+
 fn planned(targets: Vec<Target>, force: Force) -> Plan {
     meros::plan(&meros::read(targets).unwrap(), force).unwrap()
 }
@@ -641,32 +645,65 @@ fn ac20_declared_member_is_written_beside_an_untouched_user_member() {
 }
 
 #[test]
-fn ac21_yaml_target_with_a_comment_fails_read_naming_the_file() {
+fn ac21_yaml_target_with_comments_is_edited_keeping_every_comment() {
     let file = scratch("ac21").join("a.yaml");
-    fs::write(&file, "# note\nkey: value\n").unwrap();
-
-    let error = meros::read(vec![target(
+    fs::write(
         &file,
-        Format::Yaml,
-        Schema::default(),
-        enforce([("other", text("v"))]),
-        Record::default(),
-    )])
-    .unwrap_err();
-    let ReadError::Parse {
-        file: named,
-        source,
-    } = &error
-    else {
-        panic!("expected a parse failure, got {error:?}");
-    };
-    assert_eq!(named, &file);
-    assert!(matches!(
-        source,
-        FormatError::UnsupportedYaml(YamlFeature::Comment)
-    ));
-    assert!(error.to_string().contains(&file.display().to_string()));
-    assert_eq!(bytes(&file), b"# note\nkey: value\n");
+        "# header\ntool:\n  # above a\n  a: one # trailing a\n  # above b\n  b: two\n  # above keep\n  keep: user # trailing keep\n# footer\n",
+    )
+    .unwrap();
+    let owned = record(&json!({
+        "tool.a": { "owned": hash("\"one\"") },
+        "tool.b": { "owned": hash("\"two\"") },
+    }));
+    let declaration = || enforce([("tool.a", text("uno")), ("tool.c", text("new"))]);
+
+    let result = applied(yaml(&file, declaration(), owned));
+    assert_eq!(
+        result.outcomes.get(&key("tool.a")),
+        Some(&Outcome::Replaced)
+    );
+    assert_eq!(result.outcomes.get(&key("tool.b")), Some(&Outcome::Removed));
+    assert_eq!(result.outcomes.get(&key("tool.c")), Some(&Outcome::Created));
+    let written = String::from_utf8(bytes(&file)).unwrap();
+    assert!(written.contains("a: uno"), "{written}");
+    assert!(!written.contains("two"), "{written}");
+    assert!(written.contains("c: new"), "{written}");
+    assert!(written.contains("keep: user # trailing keep"), "{written}");
+    let mut previous = 0;
+    for comment in [
+        "# header",
+        "# above a",
+        "# trailing a",
+        "# above b",
+        "# above keep",
+        "# trailing keep",
+        "# footer",
+    ] {
+        assert_eq!(
+            written.matches(comment).count(),
+            1,
+            "{comment} in {written}"
+        );
+        let position = written.find(comment).unwrap();
+        assert!(
+            previous <= position,
+            "{comment} keeps its order in {written}"
+        );
+        previous = position;
+    }
+
+    let reread = applied(yaml(&file, declaration(), result.record.clone()));
+    assert!(
+        reread
+            .outcomes
+            .values()
+            .all(|outcome| *outcome == Outcome::Unchanged),
+        "{:?}",
+        reread.outcomes
+    );
+    assert_eq!(reread.record, result.record);
+    assert_eq!(String::from_utf8(bytes(&file)).unwrap(), written);
 }
 
 #[test]
@@ -989,4 +1026,92 @@ fn ac32_enforce_unit_switched_to_create_only_is_relabelled_seeded_then_released(
     );
     assert!(!released.record.entries.contains_key(&key("name")));
     assert_eq!(bytes(&file), written);
+}
+
+#[test]
+fn ac33_owned_yaml_compound_value_holding_a_comment_conflicts_instead_of_losing_it() {
+    let file = scratch("ac33").join("a.yaml");
+    let created = applied(yaml(
+        &file,
+        enforce([("args", list([text("a"), text("b")]))]),
+        Record::default(),
+    ));
+    assert_eq!(created.outcomes.get(&key("args")), Some(&Outcome::Created));
+    let commented = "# above\nargs:\n  - a # pinned\n  - b\n";
+    fs::write(&file, commented).unwrap();
+
+    for declaration in [
+        enforce([("args", list([text("c")]))]),
+        Declaration::default(),
+    ] {
+        let plan = planned(
+            vec![yaml(&file, declaration, created.record.clone())],
+            Force::Off,
+        );
+        assert_eq!(
+            plan.conflicts().cloned().collect::<Vec<_>>(),
+            [Conflict {
+                unit: key("args"),
+                cause: Cause::Value(ValueCause::InnerComment),
+            }]
+        );
+        assert!(matches!(
+            meros::apply(plan),
+            Err(ApplyError::Conflicted { count: 1 })
+        ));
+        assert_eq!(bytes(&file), commented.as_bytes());
+    }
+}
+
+#[test]
+fn ac34_commented_yaml_target_with_an_unsupported_feature_fails_read_naming_the_file() {
+    let dir = scratch("ac34");
+    for (name, source, refused) in [
+        (
+            "anchor",
+            "# note\na: &x 1 # here\n",
+            &[YamlFeature::Anchor][..],
+        ),
+        (
+            "alias",
+            "# note\na: &x 1\nb: *x # here\n",
+            &[YamlFeature::Anchor, YamlFeature::Alias][..],
+        ),
+        (
+            "tag",
+            "# note\na: !!str 1 # here\n",
+            &[YamlFeature::Tag][..],
+        ),
+        (
+            "duplicate",
+            "# note\na: 1 # first\na: 2 # second\n",
+            &[YamlFeature::DuplicateKey][..],
+        ),
+        (
+            "documents",
+            "# one\na: 1\n---\n# two\nb: 2\n",
+            &[YamlFeature::MultipleDocuments][..],
+        ),
+    ] {
+        let file = dir.join(format!("{name}.yaml"));
+        fs::write(&file, source).unwrap();
+
+        let error = meros::read(vec![yaml(
+            &file,
+            enforce([("other", text("v"))]),
+            Record::default(),
+        )])
+        .unwrap_err();
+        let ReadError::Parse {
+            file: named,
+            source: FormatError::UnsupportedYaml(feature),
+        } = &error
+        else {
+            panic!("{name}: expected an unsupported-YAML read failure, got {error:?}");
+        };
+        assert_eq!(named, &file);
+        assert!(refused.contains(feature), "{name}: refused as {feature:?}");
+        assert!(error.to_string().contains(&file.display().to_string()));
+        assert_eq!(bytes(&file), source.as_bytes());
+    }
 }

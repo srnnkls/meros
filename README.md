@@ -84,7 +84,7 @@ An apply has three steps, and only the first and last touch the filesystem:
 
 TOML and JSONC are edited in place: comments and formatting outside the changed units stay. A created unit is appended at the end of its parent in the style of its siblings, with missing parents created the same way; a removed unit's leading comment stays with the next key or in place; a parent emptied by removal stays.
 
-YAML follows the 1.2 core schema, so timestamps are strings. A YAML target with comments, anchors, aliases, tags, duplicate keys or several documents fails `read`. Other YAML targets are rebuilt with only owned units changed in value; indentation and quoting of unowned content may change.
+YAML follows the 1.2 core schema, so timestamps are strings. A YAML target with anchors, aliases, tags, duplicate keys or several documents fails `read`. Other YAML targets are rebuilt with only owned units changed in value; indentation and quoting of unowned content may change, and flow collections are written in block style. Comments are kept: a comment on its own line stays above the key or element after it, and a comment ending a line stays at the end of that key's or element's line. A removed unit's comments move above the next key or element, else below the previous one, else below its parent.
 
 A declaration fails `read` when its format cannot hold a value: null in TOML, a datetime in JSON or YAML.
 
