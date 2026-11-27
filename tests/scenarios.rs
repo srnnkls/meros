@@ -1115,3 +1115,117 @@ fn ac34_commented_yaml_target_with_an_unsupported_feature_fails_read_naming_the_
         assert_eq!(bytes(&file), source.as_bytes());
     }
 }
+
+fn members(file: &std::path::Path, declaration: Declaration, record: Record) -> Target {
+    target(
+        file,
+        Format::Toml,
+        schema([("env", Identity::Members)]),
+        declaration,
+        record,
+    )
+}
+
+#[test]
+fn adopt_records_accepted_present_units_over_the_existing_record_without_writing() {
+    let file = scratch("adopt").join("a.toml");
+    let source = "[env]\nA = \"x\"\nB = \"y\"\nD = \"z\"\n";
+    fs::write(&file, source).unwrap();
+    let existing = record(&json!({ "env.gone": { "owned": hash("\"g\"") } }));
+    let absent = || enforce([("env.C", text("w"))]);
+
+    let adopt = |existing: Record| {
+        let snapshot = meros::read(vec![members(&file, absent(), existing)]).unwrap();
+        let mut visited = Vec::new();
+        let adopted = meros::adopt(&snapshot, &file, |unit, value| {
+            visited.push((unit.as_str().to_owned(), value.clone()));
+            match unit.as_str() {
+                "env.A" => Some(Policy::Enforce),
+                "env.B" => Some(Policy::CreateOnly),
+                _ => None,
+            }
+        })
+        .unwrap();
+        visited.sort_by(|(a, _), (b, _)| a.cmp(b));
+        (adopted, visited)
+    };
+
+    let (adopted, visited) = adopt(existing);
+    assert_eq!(
+        visited,
+        [
+            ("env.A".to_owned(), text("x")),
+            ("env.B".to_owned(), text("y")),
+            ("env.D".to_owned(), text("z")),
+        ]
+    );
+    let expected = json!({
+        "scheme": "meros-1",
+        "entries": {
+            "env.A": { "owned": hash("\"x\"") },
+            "env.B": { "seeded": hash("\"y\"") },
+            "env.gone": { "owned": hash("\"g\"") },
+        },
+    });
+    assert_eq!(serialized(&adopted), expected);
+    assert_eq!(bytes(&file), source.as_bytes());
+
+    let (readopted, _) = adopt(adopted);
+    assert_eq!(
+        serialized(&readopted),
+        expected,
+        "adopting twice records the same entries"
+    );
+    assert_eq!(bytes(&file), source.as_bytes());
+}
+
+#[test]
+fn adopted_unit_is_mine_for_a_later_plan_until_the_user_edits_it() {
+    let file = scratch("adopt-plan").join("a.toml");
+    fs::write(&file, "[env]\nA = \"x\"\n").unwrap();
+    let declared = || enforce([("env.A", text("x"))]);
+    let snapshot = meros::read(vec![members(&file, declared(), Record::default())]).unwrap();
+    let adopted = meros::adopt(&snapshot, &file, |_, _| Some(Policy::Enforce)).unwrap();
+
+    let untouched = applied(members(&file, declared(), adopted.clone()));
+    assert_eq!(
+        untouched.outcomes.get(&key("env.A")),
+        Some(&Outcome::Unchanged)
+    );
+    assert_eq!(
+        serialized(&untouched.record),
+        json!({ "scheme": "meros-1", "entries": { "env.A": { "owned": hash("\"x\"") } } })
+    );
+
+    fs::write(&file, "[env]\nA = \"u\"\n").unwrap();
+    let plan = planned(vec![members(&file, declared(), adopted)], Force::Off);
+    assert_eq!(
+        plan.conflicts()
+            .map(|conflict| conflict.unit.clone())
+            .collect::<Vec<_>>(),
+        [key("env.A")]
+    );
+    assert!(matches!(
+        meros::apply(plan),
+        Err(ApplyError::Conflicted { count: 1 })
+    ));
+    assert_eq!(bytes(&file), b"[env]\nA = \"u\"\n");
+}
+
+#[test]
+fn adopt_fails_on_an_unprojectable_value_and_writes_nothing() {
+    let file = scratch("adopt-unprojectable").join("a.toml");
+    let source = "[env]\nN = nan\n";
+    fs::write(&file, source).unwrap();
+    let snapshot = meros::read(vec![members(
+        &file,
+        Declaration::default(),
+        Record::default(),
+    )])
+    .unwrap();
+
+    let adopted: Result<Record, meros::AdoptError> =
+        meros::adopt(&snapshot, &file, |_, _| Some(Policy::Enforce));
+    assert!(adopted.is_err(), "{adopted:?}");
+    assert_eq!(bytes(&file), source.as_bytes());
+}

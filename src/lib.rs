@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod adopt;
 mod apply;
 mod error;
 mod format;
@@ -15,10 +16,11 @@ mod value;
 use std::fs::Permissions;
 use std::path::PathBuf;
 
+pub use adopt::adopt;
 pub use apply::{Applied, AppliedTarget, apply};
 pub use error::{
-    ApplyError, DeclarationError, FormatError, PathError, PlanError, ReadError, SchemaError,
-    YamlFeature,
+    AdoptError, ApplyError, DeclarationError, FormatError, PathError, PlanError, ReadError,
+    SchemaError, YamlFeature,
 };
 pub use format::Format;
 pub use path::Path;

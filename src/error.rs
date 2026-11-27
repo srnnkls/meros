@@ -5,6 +5,7 @@ use thiserror::Error;
 use crate::apply::AppliedTarget;
 use crate::path::Path;
 use crate::schema::Identity;
+use crate::unit::UnitKey;
 
 /// Why a string is not a valid taxis path.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -190,6 +191,25 @@ pub enum PlanError {
         file: PathBuf,
         /// The adapter's failure.
         source: FormatError,
+    },
+}
+
+/// Why `adopt` failed.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum AdoptError {
+    /// No target in the snapshot names the file.
+    #[error("no target names {file}")]
+    UnknownTarget {
+        /// The file as passed.
+        file: PathBuf,
+    },
+    /// An accepted current value has no canonical projection.
+    #[error("{file}: {} holds NaN, an infinity or an integer beyond 2^53", unit.as_str())]
+    Unprojectable {
+        /// The target's file as declared.
+        file: PathBuf,
+        /// The unit holding the value.
+        unit: UnitKey,
     },
 }
 

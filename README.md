@@ -80,6 +80,12 @@ An apply has three steps, and only the first and last touch the filesystem:
 
 `apply` returns a new record and the outcomes for every target. `Owned` entries are hashed from the written document, or from the read document when nothing was written; `Seeded` entries keep the hash they were recorded with.
 
+## Adopting values
+
+`adopt` takes a snapshot, one of its target files and a callback, and returns that target's record with the values the callback accepts recorded; it writes nothing. The callback sees the key and current value of every present unit the target's schema addresses, and answers `Some(Policy::Enforce)` to record the unit `Owned`, `Some(Policy::CreateOnly)` to record it `Seeded`, or `None` to leave it as the record has it. Entries for other units stay. Adopting the same values again returns the same record.
+
+A later plan over the adopted record treats an `Owned` unit as mine while the file holds the adopted value: `Unchanged` when it matches the declaration, a foreign edit once the user changes it. `adopt` fails when no target names the file or an accepted value has no canonical projection.
+
 ## Formats
 
 TOML and JSONC are edited in place: comments and formatting outside the changed units stay. A created unit is appended at the end of its parent in the style of its siblings, with missing parents created the same way; a removed unit's leading comment stays with the next key or in place; a parent emptied by removal stays.
