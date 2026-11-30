@@ -1,2 +1,2 @@
 [tasks.loqui]
-file = "git::https://github.com/srnnkls/loqui.git//bin/loqui?ref=main"
+file = "git::https://github.com/srnnkls/loqui.git//bin/loqui?ref=5ff3928ce414ec42aef90f5cb76af7ef5f0eed9c"

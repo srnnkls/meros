@@ -3,11 +3,11 @@
 // A project's `hk.pkl` passes the merged step maps of its languages:
 //
 //     hooks = gate.standard(rust.fast, rust.heavy, rust.fixers)
-import "package://github.com/jdx/hk/releases/download/v2.13.0/hk@2.13.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Config.pkl"
 
 typealias Steps = Mapping<String, Config.Step>
 
-function standard(fast: Steps, heavy: Steps, fixers: Steps): Mapping<String, Config.Hook> = new {
+function standard(fast: Steps, heavy: Steps, fixers: Steps): Mapping<String, Config.Hook> = let (all = new Mapping<String, Config.Step> { ...fast; ...heavy }) new {
   ["pre-commit"] {
     fix = true
     stage = true
@@ -16,11 +16,12 @@ function standard(fast: Steps, heavy: Steps, fixers: Steps): Mapping<String, Con
     stash = "none"
     steps = fast
   }
+  // The same steps as `check`, which CI runs.
+  ["pre-push"] {
+    steps = all
+  }
   ["check"] {
-    steps = new Mapping<String, Config.Step> {
-      ...fast
-      ...heavy
-    }
+    steps = all
   }
   ["fix"] {
     fix = true
