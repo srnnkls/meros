@@ -39,6 +39,12 @@ pub enum SchemaError {
         /// The atomic unit containing it.
         atomic: Path,
     },
+    /// A `Members` container refines its members both through `[]` and by name.
+    #[error("schema entry {path} refines its members both through [] and by name")]
+    MixedRefinement {
+        /// The `Members` container.
+        path: Path,
+    },
     /// A schema entry ends in `[]`, but a refined element takes no identity of its own.
     #[error("schema entry {path} names a refined element, which takes no identity of its own")]
     RefinedElement {

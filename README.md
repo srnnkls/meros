@@ -43,6 +43,8 @@ The schema gives each container path one of four identities:
 
 A schema entry under `path[]` refines the elements of a keyed list or the members of a map. A refined element is no longer a unit itself: its units are the refined paths plus one atomic unit per other declared field, and its identity field belongs to its address. With `repos` as `Keyed(id)` and `repos[].args` as `Set`, each argument of `repos[id="ruff"]` is its own unit, `repos[id="ruff"].rev` is another, and the element is created with its `id` when its first unit is created and removed when its last unit is removed and only `id` remains.
 
+An entry for one named member of a `Members` container, `path.name`, refines that member alone; its siblings stay atomic units. With `workspace` and `workspace.package` both `Members`, `workspace.resolver` is one unit and each key of `workspace.package` is another, so a tool can own `workspace.package.edition` beside the user's `workspace.package.license`. A container refines its members either through `[]` or by name, not both.
+
 Content the schema cannot address stays untouched and is never a unit: a keyed element missing its field or holding a non-literal one, a non-map element in a keyed list, a compound or unprojectable element in a set. A schema entry nested inside an atomic unit, or a declaration with overlapping paths, is an error.
 
 ## Policies and outcomes

@@ -1229,3 +1229,65 @@ fn adopt_fails_on_an_unprojectable_value_and_writes_nothing() {
     assert!(adopted.is_err(), "{adopted:?}");
     assert_eq!(bytes(&file), source.as_bytes());
 }
+
+#[test]
+fn named_member_is_owned_member_by_member_beside_the_users_keys() {
+    let file = scratch("named-member").join("Cargo.toml");
+    fs::write(
+        &file,
+        "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nlicense = \"MIT\" # the user's\n",
+    )
+    .unwrap();
+    let cargo = || {
+        schema([
+            ("workspace", Identity::Members),
+            ("workspace.package", Identity::Members),
+        ])
+    };
+
+    let first = applied(target(
+        &file,
+        Format::Toml,
+        cargo(),
+        enforce([
+            ("workspace.resolver", text("3")),
+            ("workspace.package.edition", text("2024")),
+        ]),
+        Record::default(),
+    ));
+    for unit in ["workspace.resolver", "workspace.package.edition"] {
+        assert_eq!(
+            first.outcomes.get(&key(unit)),
+            Some(&Outcome::Created),
+            "{unit}"
+        );
+    }
+    let written = String::from_utf8(bytes(&file)).unwrap();
+    assert!(
+        written.contains("license = \"MIT\" # the user's"),
+        "{written}"
+    );
+    assert!(written.contains("edition = \"2024\""), "{written}");
+
+    let retired = applied(target(
+        &file,
+        Format::Toml,
+        cargo(),
+        Declaration::default(),
+        first.record,
+    ));
+    for unit in ["workspace.resolver", "workspace.package.edition"] {
+        assert_eq!(
+            retired.outcomes.get(&key(unit)),
+            Some(&Outcome::Removed),
+            "{unit}"
+        );
+    }
+    let kept = String::from_utf8(bytes(&file)).unwrap();
+    assert!(kept.contains("members = [\"crates/*\"]"), "{kept}");
+    assert!(kept.contains("license = \"MIT\" # the user's"), "{kept}");
+    assert!(
+        !kept.contains("edition") && !kept.contains("resolver"),
+        "{kept}"
+    );
+}

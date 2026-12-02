@@ -236,17 +236,41 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// The scope's direct containers: entries reached from it by keys alone.
+    /// The scope's direct containers: entries reached from it by keys alone, without the
+    /// named members refined inside another of them.
     fn containers(&self, prefix: &[Segment]) -> Vec<(Vec<String>, &'a Identity)> {
         let schema: &'a Schema = self.schema;
-        schema
+        let reached: Vec<_> = schema
             .entries
             .iter()
             .filter_map(|(path, identity)| {
                 let path = keys(path.segments.strip_prefix(prefix)?)?;
                 (!path.is_empty()).then_some((path, identity))
             })
+            .collect();
+        reached
+            .iter()
+            .filter(|(path, _)| {
+                !reached
+                    .iter()
+                    .any(|(outer, _)| outer.len() < path.len() && path.starts_with(outer))
+            })
+            .cloned()
             .collect()
+    }
+
+    /// The identity of the entry refining the container's member `name` alone, if any.
+    fn named(&self, container: &[Segment], name: &str) -> Option<&'a Identity> {
+        let schema: &'a Schema = self.schema;
+        schema
+            .entries
+            .iter()
+            .find(|(path, _)| {
+                path.segments.len() == container.len() + 1
+                    && path.segments.starts_with(container)
+                    && matches!(&path.segments[container.len()], Segment::Key(key) if key == name)
+            })
+            .map(|(_, identity)| identity)
     }
 
     /// Whether a `[]` entry refines the container's elements or members.
@@ -622,6 +646,10 @@ impl<'a> Walk<'a> {
 
         let refined = self.refined(&container.schema);
         for (name, (value, declared)) in members {
+            if let Some(identity) = self.named(&container.schema, &name) {
+                self.container(container, std::slice::from_ref(&name), identity, declared);
+                continue;
+            }
             let address = extend(&container.address, std::slice::from_ref(&name));
             self.steps.push(Step::Key(name));
             let duplicated = container.duplicated || self.duplicated();
@@ -1131,6 +1159,42 @@ mod tests {
             BTreeMap::from([
                 ("env.X".to_owned(), (Current::Duplicated, None)),
                 ("env.Y".to_owned(), (Current::Present(text("2")), None)),
+            ]),
+        );
+    }
+
+    #[test]
+    fn derive_refines_a_named_member_alone() {
+        let document = document(map([(
+            "workspace",
+            map([
+                ("members", Value::List(vec![text("crates/*")])),
+                ("package", map([("license", text("MIT"))])),
+            ]),
+        )]));
+        assert_eq!(
+            units(
+                &schema(&[
+                    ("workspace", Identity::Members),
+                    ("workspace.package", Identity::Members),
+                ]),
+                &declare([("workspace.package.edition", text("2024"), Policy::Enforce)]),
+                &document,
+                Format::Toml,
+            ),
+            BTreeMap::from([
+                (
+                    "workspace.members".to_owned(),
+                    (Current::Present(Value::List(vec![text("crates/*")])), None),
+                ),
+                (
+                    "workspace.package.edition".to_owned(),
+                    (Current::Absent, Some(enforce(text("2024")))),
+                ),
+                (
+                    "workspace.package.license".to_owned(),
+                    (Current::Present(text("MIT")), None),
+                ),
             ]),
         );
     }

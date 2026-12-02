@@ -28,9 +28,11 @@ pub struct Schema {
 }
 
 impl Schema {
-    /// Fails on an entry ending in `[]`, since a refined element takes no identity of its own,
-    /// and on an entry nested inside an atomic unit: below another entry other than through
-    /// a `[]` refining its keyed elements or members, or below a `[]` with no such entry.
+    /// Fails on an entry ending in `[]`, since a refined element takes no identity of its own;
+    /// on an entry nested inside an atomic unit: below another entry other than through a `[]`
+    /// refining its keyed elements or members or a named member with an entry of its own, or
+    /// below a `[]` with no such entry; and on a `Members` container refining its members both
+    /// through `[]` and by name.
     pub(crate) fn validate(&self) -> Result<(), SchemaError> {
         for (path, _) in &self.entries {
             let segments = &path.segments;
@@ -48,9 +50,23 @@ impl Schema {
                 if depth < segments.len()
                     && segments.starts_with(&container.segments)
                     && !(identity.refinable() && segments[depth] == Segment::Any)
+                    && !self.names_member(&segments[..=depth], identity)
                 {
                     return Err(nested(&container.segments));
                 }
+            }
+            if let Some((Segment::Key(_), parent)) = segments.split_last()
+                && self.names_member(segments, &self.identity(parent))
+                && self.entries.iter().any(|(other, _)| {
+                    other.segments.starts_with(parent)
+                        && other.segments.get(parent.len()) == Some(&Segment::Any)
+                })
+            {
+                return Err(SchemaError::MixedRefinement {
+                    path: Path {
+                        segments: parent.to_vec(),
+                    },
+                });
             }
             for (depth, _) in segments
                 .iter()
@@ -65,6 +81,22 @@ impl Schema {
             }
         }
         Ok(())
+    }
+
+    /// The identity of the entry at `path`; a path without an entry is `Atomic`.
+    pub(crate) fn identity(&self, path: &[Segment]) -> Identity {
+        self.entries
+            .iter()
+            .find(|(entry, _)| entry.segments == path)
+            .map_or(Identity::Atomic, |(_, identity)| identity.clone())
+    }
+
+    /// Whether `member` names one member of a `Members` container, `container` being that
+    /// container's identity, and has an entry of its own that refines it alone.
+    pub(crate) fn names_member(&self, member: &[Segment], container: &Identity) -> bool {
+        *container == Identity::Members
+            && matches!(member.last(), Some(Segment::Key(_)))
+            && self.entries.iter().any(|(path, _)| path.segments == member)
     }
 }
 
@@ -98,6 +130,9 @@ mod tests {
                 ("repos[].args", Identity::Set),
                 ("mcpServers", Identity::Members),
                 ("mcpServers[].env", Identity::Members),
+                ("workspace", Identity::Members),
+                ("workspace.package", Identity::Members),
+                ("workspace.package.keywords", Identity::Set),
             ])
             .validate(),
             Ok(()),
@@ -117,11 +152,6 @@ mod tests {
                 ],
                 "repos[].args.x",
                 "repos[].args",
-            ),
-            (
-                vec![("a", Identity::Members), ("a.b", Identity::Set)],
-                "a.b",
-                "a",
             ),
             (
                 vec![("a", Identity::Members), ("a.b.c", Identity::Set)],
@@ -148,6 +178,18 @@ mod tests {
                 }),
             );
         }
+
+        assert_eq!(
+            schema(&[
+                ("a", Identity::Members),
+                ("a.b", Identity::Members),
+                ("a[].c", Identity::Set),
+            ])
+            .validate(),
+            Err(SchemaError::MixedRefinement {
+                path: Path::parse("a").unwrap(),
+            }),
+        );
 
         assert_eq!(
             schema(&[("x", Identity::Members), ("x[]", Identity::Set)]).validate(),

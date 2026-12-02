@@ -339,7 +339,14 @@ fn atomic(hops: &[Hop], schema: &Schema) -> bool {
             .find(|(path, _)| path.segments == form)
             .map(|(_, identity)| identity);
         match (hop, identity) {
-            (Hop::Key(_), Some(Identity::Members)) => form.push(Segment::Any),
+            (Hop::Key(key), Some(Identity::Members))
+                if !schema.names_member(
+                    &[form.as_slice(), &[Segment::Key(key.clone())]].concat(),
+                    &Identity::Members,
+                ) =>
+            {
+                form.push(Segment::Any);
+            }
             (Hop::Select { field, .. }, Some(Identity::Keyed(keyed))) if field == keyed => {
                 form.push(Segment::Any);
             }
