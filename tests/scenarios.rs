@@ -1291,3 +1291,46 @@ fn named_member_is_owned_member_by_member_beside_the_users_keys() {
         "{kept}"
     );
 }
+
+#[test]
+fn ac35_tables_emptied_by_removed_units_are_removed_unless_something_else_remains() {
+    let file = scratch("ac35").join("a.toml");
+    fs::write(&file, "other = 1\n\n[kept]\nuser = true\n").unwrap();
+    let created = applied(toml(
+        &file,
+        enforce([
+            ("lints.clippy.pedantic.level", text("warn")),
+            ("kept.inner.value", text("x")),
+        ]),
+        Record::default(),
+    ));
+    assert!(
+        String::from_utf8(bytes(&file))
+            .unwrap()
+            .contains("[lints.clippy.pedantic]")
+    );
+
+    applied(toml(&file, Declaration::default(), created.record));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "other = 1\n\n[kept]\nuser = true\n"
+    );
+}
+
+#[test]
+fn ac36_emptied_table_holding_a_comment_stays() {
+    let file = scratch("ac36").join("a.toml");
+    fs::write(&file, "other = 1\n").unwrap();
+    let created = applied(toml(
+        &file,
+        enforce([("lints.clippy.todo", text("deny"))]),
+        Record::default(),
+    ));
+    let written = String::from_utf8(bytes(&file)).unwrap();
+    fs::write(&file, written.replace("todo", "# the user's note\ntodo")).unwrap();
+
+    applied(toml(&file, Declaration::default(), created.record));
+    let after = String::from_utf8(bytes(&file)).unwrap();
+    assert!(after.contains("the user's note"), "{after}");
+    assert!(!after.contains("todo"), "{after}");
+}

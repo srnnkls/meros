@@ -685,7 +685,8 @@ impl<'a> Planner<'a> {
     }
 
     /// Every planned edit: replaces, creates, then removals, where a refined keyed element
-    /// whose units are all removed is removed whole.
+    /// whose units are all removed is removed whole, and so is a container the removals
+    /// leave empty unless it holds a comment.
     fn edits(&self) -> Vec<Edit> {
         let mut changes: Vec<Edit> = self
             .replaces
@@ -707,7 +708,7 @@ impl<'a> Planner<'a> {
                 .any(|at| at.starts_with(element))
         };
 
-        let mut elements: Vec<(Vec<Step>, &str)> = self
+        let mut parents: Vec<(Vec<Step>, Option<&str>)> = self
             .removals
             .iter()
             .flat_map(|(hops, at)| {
@@ -715,21 +716,28 @@ impl<'a> Planner<'a> {
                     .enumerate()
                     .take(hops.len().saturating_sub(1))
                     .filter_map(|(depth, hop)| match hop {
-                        Hop::Select { field, .. } => Some((at[..=depth].to_vec(), field.as_str())),
-                        _ => None,
+                        Hop::Select { field, .. } => {
+                            Some((at[..=depth].to_vec(), Some(field.as_str())))
+                        }
+                        Hop::Key(_) => Some((at[..=depth].to_vec(), None)),
+                        Hop::Element(_) => None,
                     })
             })
             .collect();
-        elements.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        elements.dedup();
+        parents.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        parents.dedup();
         let mut removed: Vec<Vec<Step>> = self.removals.iter().map(|(_, at)| at.clone()).collect();
-        for (element, field) in elements {
-            if !touched(&element)
-                && value_at(&self.document.value, &element)
-                    .is_some_and(|value| bare(value, field, &element, &removed))
-            {
-                removed.retain(|at| !at.starts_with(&element));
-                removed.push(element);
+        for (parent, identity) in parents {
+            let emptied = |value: &Value| match identity {
+                Some(field) => bare(value, field, &parent, &removed),
+                None => {
+                    !self.document.commented.contains(&parent)
+                        && !remains(value, &within_prefix(&removed, &parent))
+                }
+            };
+            if !touched(&parent) && value_at(&self.document.value, &parent).is_some_and(emptied) {
+                removed.retain(|at| !at.starts_with(&parent));
+                removed.push(parent);
             }
         }
         changes.extend(removed.into_iter().map(|at| Edit::Remove { at }));
@@ -799,10 +807,7 @@ fn value_at<'a>(mut value: &'a Value, steps: &[Step]) -> Option<&'a Value> {
 /// Whether a keyed element at `at` keeps only its identity field once `removed` is gone,
 /// counting containers the removals empty as gone.
 fn bare(element: &Value, field: &str, at: &[Step], removed: &[Vec<Step>]) -> bool {
-    let below: Vec<&[Step]> = removed
-        .iter()
-        .filter_map(|removed| removed.strip_prefix(at))
-        .collect();
+    let below = within_prefix(removed, at);
     let Value::Map(members) = element else {
         return false;
     };
@@ -810,6 +815,13 @@ fn bare(element: &Value, field: &str, at: &[Step], removed: &[Vec<Step>]) -> boo
         .iter()
         .filter(|(name, _)| name.as_str() != field)
         .all(|(name, member)| !remains(member, &within(&below, &Step::Key(name.clone()))))
+}
+
+fn within_prefix<'a>(removed: &'a [Vec<Step>], at: &[Step]) -> Vec<&'a [Step]> {
+    removed
+        .iter()
+        .filter_map(|removed| removed.strip_prefix(at))
+        .collect()
 }
 
 fn within<'a>(removed: &[&'a [Step]], step: &Step) -> Vec<&'a [Step]> {
