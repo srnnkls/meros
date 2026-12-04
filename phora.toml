@@ -11,17 +11,17 @@ include = ["/docs/", "/cmd/", "/internal/", "/README.md", "/AGENTS.md"]
 [sources.loqui-common]
 repo = "srnnkls/loqui"
 root = "blueprints/common"
-rev = "9fb7a325a18dece6ddc1dec66f00b021233749b6"
+rev = "df0f98871ccbffd9fa488c9630275aba050765ac"
 
 [sources.loqui-rust]
 repo = "srnnkls/loqui"
 root = "blueprints/rust"
-rev = "9fb7a325a18dece6ddc1dec66f00b021233749b6"
+rev = "df0f98871ccbffd9fa488c9630275aba050765ac"
 
 [sources.loqui-rust-release]
 repo = "srnnkls/loqui"
 root = "blueprints/rust-release"
-rev = "9fb7a325a18dece6ddc1dec66f00b021233749b6"
+rev = "df0f98871ccbffd9fa488c9630275aba050765ac"
 
 [targets.resources]
 path = "resources"

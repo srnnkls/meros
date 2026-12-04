@@ -1,2 +1,5 @@
+[tools]
+rust = { version = "1.100.1", components = "clippy,rustfmt" }
+
 [tasks.loqui]
 file = "git::https://github.com/srnnkls/loqui.git//bin/loqui?ref=main"

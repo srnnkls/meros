@@ -1,4 +1,4 @@
-import "package://github.com/jdx/hk/releases/download/v2.13.0/hk@2.13.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Config.pkl"
 
 local rustGlob = List("**/*.rs", "**/Cargo.toml", "Cargo.lock", ".loqui/rust/lints.toml")
 

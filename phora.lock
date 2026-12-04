@@ -19,23 +19,23 @@ config_digest = "blake3:0613e318090a8e27aacb26cdbd1e8fdeb0f0f0c58129ba71fe11ff4a
 [[sources]]
 name = "loqui-common"
 git = "https://github.com/srnnkls/loqui.git"
-resolved = "9fb7a325a18dece6ddc1dec66f00b021233749b6"
-commit = "9fb7a325a18dece6ddc1dec66f00b021233749b6"
-digest = "blake3:04f9206503fed787ae4d7b69e67f098b60ce3a1b48546de71802a390c2b6ee17"
+resolved = "df0f98871ccbffd9fa488c9630275aba050765ac"
+commit = "df0f98871ccbffd9fa488c9630275aba050765ac"
+digest = "blake3:2fb06f068e55a8dcada8bf128216f382d46581107065e82503f6c6a11e838ad8"
 config_digest = "blake3:da381a6ace31d38983d6e867d9bd225365a9691a29d499bf5b1c64e52ee5163e"
 
 [[sources]]
 name = "loqui-rust"
 git = "https://github.com/srnnkls/loqui.git"
-resolved = "9fb7a325a18dece6ddc1dec66f00b021233749b6"
-commit = "9fb7a325a18dece6ddc1dec66f00b021233749b6"
-digest = "blake3:c6b6612e0c4ecd8bba826b55ea6d58f4143ee37f7d6ce2190089bc41ce593d94"
+resolved = "df0f98871ccbffd9fa488c9630275aba050765ac"
+commit = "df0f98871ccbffd9fa488c9630275aba050765ac"
+digest = "blake3:82ce2f6e1228c5257a4c5a35b641c4c283da21f65581b065360f8705c64d9742"
 config_digest = "blake3:4aaf1aea62c3a5a7239b313e37e15db26fbe62a2c1a3e0fe5cf4fe8e65b53599"
 
 [[sources]]
 name = "loqui-rust-release"
 git = "https://github.com/srnnkls/loqui.git"
-resolved = "9fb7a325a18dece6ddc1dec66f00b021233749b6"
-commit = "9fb7a325a18dece6ddc1dec66f00b021233749b6"
-digest = "blake3:0b4b201cd9431a1b3e77a7ae02e8653688d9189784c087db30295ec94eb4d477"
+resolved = "df0f98871ccbffd9fa488c9630275aba050765ac"
+commit = "df0f98871ccbffd9fa488c9630275aba050765ac"
+digest = "blake3:7ab064c928f175a1d0a04f16af707eeeeb3a83882676fa78c17b1211c987f295"
 config_digest = "blake3:30d7d2aeb7f8c7b458244b7ea896c26962e4c7cc9798dc169a7baf8b6e3e08ca"

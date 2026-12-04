@@ -3,24 +3,45 @@
 // A project's `hk.pkl` passes the merged step maps of its languages:
 //
 //     hooks = gate.standard(rust.fast, rust.heavy, rust.fixers)
-import "package://github.com/jdx/hk/releases/download/v2.13.0/hk@2.13.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Config.pkl"
 
 typealias Steps = Mapping<String, Config.Step>
 
-function standard(fast: Steps, heavy: Steps, fixers: Steps): Mapping<String, Config.Hook> = new {
+// Steps every project runs: one toolchain locally and in CI, and sound workflows.
+local pins: Steps = new {
+  ["tool-pins"] {
+    glob = List("mise.toml", "mise.*.toml", ".mise.toml", ".config/mise/**", ".tool-versions")
+    check = "mise run loqui check-pins"
+  }
+  ["workflows"] {
+    glob = List(
+      ".github/workflows/**",
+      ".github/dependabot.yml",
+      ".github/dependabot.yaml",
+      ".github/jactionlint.yaml",
+      "**/action.yml",
+      "**/action.yaml"
+    )
+    check = "jactionlint {{files}}"
+    fix = "jactionlint --fix {{files}}"
+  }
+}
+
+function standard(fast: Steps, heavy: Steps, fixers: Steps): Mapping<String, Config.Hook> = let (quick = new Mapping<String, Config.Step> { ...pins; ...fast }) let (all = new Mapping<String, Config.Step> { ...quick; ...heavy }) new {
   ["pre-commit"] {
     fix = true
     stage = true
     fail_on_fix = true
     // Checks read the working tree; stashing untracked files has corrupted worktrees.
     stash = "none"
-    steps = fast
+    steps = quick
+  }
+  // The same steps as `check`, which CI runs.
+  ["pre-push"] {
+    steps = all
   }
   ["check"] {
-    steps = new Mapping<String, Config.Step> {
-      ...fast
-      ...heavy
-    }
+    steps = all
   }
   ["fix"] {
     fix = true
