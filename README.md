@@ -18,7 +18,7 @@ meros handles TOML, JSON with comments (JSONC) and YAML. It runs on Unix only.
 - *Path* — taxis's grammar: TOML bare and quoted keys joined by `.`, and `[field=literal]` selectors with a TOML string, integer or boolean literal. There are no indexes. `[]`, meaning any element or member, appears only in schema paths.
 - *Schema* — the identity of each container path in one file. A path without an entry is one atomic unit.
 - *Declaration* — the desired value and policy per path for one file, expanded into units through the schema.
-- *Record* — what the tool last wrote in one file: a hash scheme and, per unit key, an `Owned` or `Seeded` entry holding the SHA-256 of the written value. It is a plain serde value that the caller stores.
+- *Record* — what the tool last wrote in one file: a hash scheme and, per unit key, an `Owned` or `Seeded` entry holding the SHA-256 of the written value, plus the containers the tool created around its entries. It is a plain serde value that the caller stores.
 - *Mine* — a unit is mine iff the record has an entry for it and the unit's current value hashes to that entry.
 - *Released* — the record entry is dropped and the file keeps the value.
 
@@ -90,7 +90,7 @@ A later plan over the adopted record treats an `Owned` unit as mine while the fi
 
 ## Formats
 
-TOML and JSONC are edited in place: comments and formatting outside the changed units stay. A created unit is appended at the end of its parent in the style of its siblings, with missing parents created the same way; a removed unit's leading comment stays with the next key or in place; a parent emptied by removal stays.
+TOML and JSONC are edited in place: comments and formatting outside the changed units stay. A created unit is appended at the end of its parent in the style of its siblings, with missing parents created the same way; a removed unit's leading comment stays with the next key or in place. A parent the tool created goes once removals empty it, unless a comment sits inside it or on its own line or the same plan writes into it; any other parent emptied by removal stays.
 
 YAML follows the 1.2 core schema, so timestamps are strings. A YAML target with anchors, aliases, tags, duplicate keys or several documents fails `read`. Other YAML targets are rebuilt with only owned units changed in value; indentation and quoting of unowned content may change, and flow collections are written in block style. Comments are kept: a comment on its own line stays above the key or element after it, and a comment ending a line stays at the end of that key's or element's line. A removed unit's comments move above the next key or element, else below the previous one, else below its parent.
 

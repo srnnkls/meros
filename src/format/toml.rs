@@ -17,6 +17,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Document, FormatError> {
     Ok(Document {
         value,
         commented: reader.commented,
+        annotated: reader.annotated,
         // TOML rejects duplicate keys while parsing.
         duplicated: BTreeSet::new(),
     })
@@ -54,6 +55,7 @@ fn syntax(error: impl Display) -> FormatError {
 struct Reader {
     at: Vec<Step>,
     commented: BTreeSet<Vec<Step>>,
+    annotated: BTreeSet<Vec<Step>>,
 }
 
 impl Reader {
@@ -129,8 +131,17 @@ impl Reader {
                     .is_some_and(|table| commented_decor(table.decor())),
                 Item::None => false,
             };
-            let (member, commented) =
-                self.within(Step::Key(key.to_owned()), |reader| reader.item(item));
+            let own_line = match item {
+                Item::Value(value) => value.decor().suffix(),
+                Item::Table(table) => table.decor().suffix(),
+                Item::ArrayOfTables(_) | Item::None => None,
+            };
+            let (member, commented) = self.within(Step::Key(key.to_owned()), |reader| {
+                if own_line.is_some_and(commented_raw) {
+                    reader.annotated.insert(reader.at.clone());
+                }
+                reader.item(item)
+            });
             inside |= commented;
             members.insert(key.to_owned(), member);
         }

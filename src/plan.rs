@@ -172,6 +172,7 @@ fn plan_target(read: &TargetSnapshot, force: Force) -> Result<TargetPlan, PlanEr
     let absent = Document {
         value: Value::Map(BTreeMap::new()),
         commented: BTreeSet::new(),
+        annotated: BTreeSet::new(),
         duplicated: BTreeSet::new(),
     };
     let (bytes, document) = match &read.file {
@@ -180,21 +181,21 @@ fn plan_target(read: &TargetSnapshot, force: Force) -> Result<TargetPlan, PlanEr
         } => (bytes.as_slice(), document),
         FileState::Absent => (&[][..], &absent),
     };
-    let no_record = BTreeMap::new();
+    let no_record = Record::default();
     let (recorded, notices) = match target.record.scheme {
-        Scheme::Meros1 => (&target.record.entries, Vec::new()),
+        Scheme::Meros1 => (&target.record, Vec::new()),
         Scheme::Unknown => (&no_record, vec![Notice::RecordSchemeUnknown]),
     };
 
     let units = derive(&target.schema, &target.declaration, document, target.format);
     let current: Vec<(&Unit, Option<Vec<Hop>>)> =
         units.iter().map(|unit| (unit, hops(&unit.key))).collect();
-    let mut planner = Planner::new(document, target.format, force);
+    let mut planner = Planner::new(document, target.format, force, recorded.containers.clone());
     for (unit, hops) in &current {
-        let entry = recorded.get(&unit.key).copied();
+        let entry = recorded.entries.get(&unit.key).copied();
         planner.unit(unit, hops.as_deref(), entry);
     }
-    for (key, entry) in recorded {
+    for (key, entry) in &recorded.entries {
         if current.iter().all(|(unit, _)| unit.key != *key) {
             planner.recorded(key, *entry, &target.schema, &current);
         }
@@ -221,6 +222,7 @@ fn plan_target(read: &TargetSnapshot, force: Force) -> Result<TargetPlan, PlanEr
         };
         (Some(written), verification)
     };
+    let containers = planner.containers();
     Ok(TargetPlan {
         read: read.clone(),
         outcomes: planner.outcomes,
@@ -229,6 +231,7 @@ fn plan_target(read: &TargetSnapshot, force: Force) -> Result<TargetPlan, PlanEr
         verification,
         record: Record {
             scheme: Scheme::Meros1,
+            containers,
             entries: planner.entries,
         },
     })
@@ -538,11 +541,18 @@ struct Planner<'a> {
     replaces: Vec<(Vec<Step>, Value)>,
     creates: Vec<NewElement>,
     removals: Vec<(Vec<Hop>, Vec<Step>)>,
+    /// The containers the tool created: those recorded, and those this plan creates.
+    created: BTreeSet<UnitKey>,
     unresolved: bool,
 }
 
 impl<'a> Planner<'a> {
-    fn new(document: &'a Document, format: Format, force: Force) -> Self {
+    fn new(
+        document: &'a Document,
+        format: Format,
+        force: Force,
+        created: BTreeSet<UnitKey>,
+    ) -> Self {
         Self {
             document,
             format,
@@ -552,6 +562,7 @@ impl<'a> Planner<'a> {
             replaces: Vec::new(),
             creates: Vec::new(),
             removals: Vec::new(),
+            created,
             unresolved: false,
         }
     }
@@ -594,9 +605,33 @@ impl<'a> Planner<'a> {
                     length,
                 }),
                 Some(hops),
-            ) => self.create(steps, &hops[found..], length, value),
+            ) => {
+                let parents = found..hops.len().saturating_sub(1);
+                self.created.extend(
+                    parents
+                        .filter(|&depth| matches!(hops[depth], Hop::Key(_)))
+                        .filter_map(|depth| address(&hops[..=depth])),
+                );
+                self.create(steps, &hops[found..], length, value);
+            }
             _ => self.unresolved = true,
         }
+    }
+
+    /// The created containers some recorded entry still lies in.
+    fn containers(&self) -> BTreeSet<UnitKey> {
+        let entries: Vec<Vec<Hop>> = self.entries.keys().filter_map(hops).collect();
+        self.created
+            .iter()
+            .filter(|container| {
+                hops(container).is_some_and(|container| {
+                    entries
+                        .iter()
+                        .any(|entry| entry.len() > container.len() && entry.starts_with(&container))
+                })
+            })
+            .cloned()
+            .collect()
     }
 
     /// Plans a record entry that no derived unit matches: an atomic unit of the current
@@ -685,7 +720,8 @@ impl<'a> Planner<'a> {
     }
 
     /// Every planned edit: replaces, creates, then removals, where a refined keyed element
-    /// whose units are all removed is removed whole.
+    /// whose units are all removed is removed whole, and so is a container the tool created
+    /// that the removals leave empty, unless a comment is inside it or on its own line.
     fn edits(&self) -> Vec<Edit> {
         let mut changes: Vec<Edit> = self
             .replaces
@@ -707,7 +743,7 @@ impl<'a> Planner<'a> {
                 .any(|at| at.starts_with(element))
         };
 
-        let mut elements: Vec<(Vec<Step>, &str)> = self
+        let mut parents: Vec<(Vec<Step>, Option<&str>)> = self
             .removals
             .iter()
             .flat_map(|(hops, at)| {
@@ -715,26 +751,52 @@ impl<'a> Planner<'a> {
                     .enumerate()
                     .take(hops.len().saturating_sub(1))
                     .filter_map(|(depth, hop)| match hop {
-                        Hop::Select { field, .. } => Some((at[..=depth].to_vec(), field.as_str())),
-                        _ => None,
+                        Hop::Select { field, .. } => {
+                            Some((at[..=depth].to_vec(), Some(field.as_str())))
+                        }
+                        Hop::Key(_) => address(&hops[..=depth])
+                            .is_some_and(|container| self.created.contains(&container))
+                            .then(|| (at[..=depth].to_vec(), None)),
+                        Hop::Element(_) => None,
                     })
             })
             .collect();
-        elements.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        elements.dedup();
+        parents.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        parents.dedup();
         let mut removed: Vec<Vec<Step>> = self.removals.iter().map(|(_, at)| at.clone()).collect();
-        for (element, field) in elements {
-            if !touched(&element)
-                && value_at(&self.document.value, &element)
-                    .is_some_and(|value| bare(value, field, &element, &removed))
-            {
-                removed.retain(|at| !at.starts_with(&element));
-                removed.push(element);
+        for (parent, identity) in parents {
+            let emptied = |value: &Value| match identity {
+                Some(field) => bare(value, field, &parent, &removed),
+                None => {
+                    !self.document.commented.contains(&parent)
+                        && !self.document.annotated.contains(&parent)
+                        && !remains(value, &within_prefix(&removed, &parent))
+                }
+            };
+            if !touched(&parent) && value_at(&self.document.value, &parent).is_some_and(emptied) {
+                removed.retain(|at| !at.starts_with(&parent));
+                removed.push(parent);
             }
         }
         changes.extend(removed.into_iter().map(|at| Edit::Remove { at }));
         changes
     }
+}
+
+/// The address of the container `hops` lead to; `None` inside a set element.
+fn address(hops: &[Hop]) -> Option<UnitKey> {
+    let segments = hops
+        .iter()
+        .map(|hop| match hop {
+            Hop::Key(key) => Some(Segment::Key(key.clone())),
+            Hop::Select { field, literal } => Some(Segment::Select {
+                field: field.clone(),
+                literal: literal.clone(),
+            }),
+            Hop::Element(_) => None,
+        })
+        .collect::<Option<_>>()?;
+    Some(UnitKey::of(&Path { segments }))
 }
 
 fn key_step(hop: &Hop) -> Option<Step> {
@@ -799,10 +861,7 @@ fn value_at<'a>(mut value: &'a Value, steps: &[Step]) -> Option<&'a Value> {
 /// Whether a keyed element at `at` keeps only its identity field once `removed` is gone,
 /// counting containers the removals empty as gone.
 fn bare(element: &Value, field: &str, at: &[Step], removed: &[Vec<Step>]) -> bool {
-    let below: Vec<&[Step]> = removed
-        .iter()
-        .filter_map(|removed| removed.strip_prefix(at))
-        .collect();
+    let below = within_prefix(removed, at);
     let Value::Map(members) = element else {
         return false;
     };
@@ -810,6 +869,13 @@ fn bare(element: &Value, field: &str, at: &[Step], removed: &[Vec<Step>]) -> boo
         .iter()
         .filter(|(name, _)| name.as_str() != field)
         .all(|(name, member)| !remains(member, &within(&below, &Step::Key(name.clone()))))
+}
+
+fn within_prefix<'a>(removed: &'a [Vec<Step>], at: &[Step]) -> Vec<&'a [Step]> {
+    removed
+        .iter()
+        .filter_map(|removed| removed.strip_prefix(at))
+        .collect()
 }
 
 fn within<'a>(removed: &[&'a [Step]], step: &Step) -> Vec<&'a [Step]> {
@@ -988,6 +1054,7 @@ mod tests {
                 .into_iter()
                 .map(|(text, entry)| (key(text), entry))
                 .collect(),
+            ..Record::default()
         }
     }
 

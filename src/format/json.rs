@@ -20,6 +20,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Document, FormatError> {
     Ok(Document {
         value,
         commented: reader.commented,
+        annotated: reader.annotated,
         duplicated: reader.duplicated,
     })
 }
@@ -67,6 +68,7 @@ fn syntax(error: impl Display) -> FormatError {
 struct Reader {
     at: Vec<Step>,
     commented: BTreeSet<Vec<Step>>,
+    annotated: BTreeSet<Vec<Step>>,
     duplicated: BTreeSet<Vec<Step>>,
 }
 
@@ -77,7 +79,9 @@ impl Reader {
                 let mut inside = commented(&node.children());
                 let mut members = BTreeMap::new();
                 for property in object.properties() {
-                    inside |= commented(&property.children());
+                    let own_line = commented(&property.children())
+                        || commented_after(&property.clone().into());
+                    inside |= own_line;
                     let key = property
                         .name()
                         .ok_or_else(|| syntax("a property without a name"))?
@@ -90,6 +94,9 @@ impl Reader {
                     let (member, commented) = self.within(Step::Key(key.clone()), |reader| {
                         if repeated {
                             reader.duplicated.insert(reader.at.clone());
+                        }
+                        if own_line {
+                            reader.annotated.insert(reader.at.clone());
                         }
                         reader.node(&value)
                     })?;
@@ -137,6 +144,13 @@ impl Reader {
 
 fn commented(children: &[CstNode]) -> bool {
     children.iter().any(CstNode::is_comment)
+}
+
+/// Whether a comment follows `node` on its line, after its comma.
+fn commented_after(node: &CstNode) -> bool {
+    node.next_siblings()
+        .take_while(|part| !part.is_newline() && (part.is_trivia() || part.is_token()))
+        .any(|part| part.is_comment())
 }
 
 /// A JSON number: an integer when written without fraction or exponent, else a float.

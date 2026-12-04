@@ -533,6 +533,7 @@ fn ac17_record_of_created_units_serializes_sorted_and_hashes_the_written_values(
                 "mid.inner": { "owned": hash("true") },
                 "zeta": { "owned": hash("\"z\"") },
             },
+            "containers": ["mid"],
         })
     );
     let stored = serde_json::to_string(&created.record).unwrap();
@@ -1290,4 +1291,161 @@ fn named_member_is_owned_member_by_member_beside_the_users_keys() {
         !kept.contains("edition") && !kept.contains("resolver"),
         "{kept}"
     );
+}
+
+#[test]
+fn ac35_tables_emptied_by_removed_units_are_removed_unless_something_else_remains() {
+    let file = scratch("ac35").join("a.toml");
+    fs::write(&file, "other = 1\n\n[kept]\nuser = true\n").unwrap();
+    let created = applied(toml(
+        &file,
+        enforce([
+            ("lints.clippy.pedantic.level", text("warn")),
+            ("kept.inner.value", text("x")),
+        ]),
+        Record::default(),
+    ));
+    assert!(
+        String::from_utf8(bytes(&file))
+            .unwrap()
+            .contains("[lints.clippy.pedantic]")
+    );
+
+    applied(toml(&file, Declaration::default(), created.record));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "other = 1\n\n[kept]\nuser = true\n"
+    );
+}
+
+#[test]
+fn ac36_emptied_table_holding_a_comment_stays() {
+    let file = scratch("ac36").join("a.toml");
+    fs::write(&file, "other = 1\n").unwrap();
+    let created = applied(toml(
+        &file,
+        enforce([("lints.clippy.todo", text("deny"))]),
+        Record::default(),
+    ));
+    let written = String::from_utf8(bytes(&file)).unwrap();
+    fs::write(&file, written.replace("todo", "# the user's note\ntodo")).unwrap();
+
+    applied(toml(&file, Declaration::default(), created.record));
+    let after = String::from_utf8(bytes(&file)).unwrap();
+    assert!(after.contains("the user's note"), "{after}");
+    assert!(!after.contains("todo"), "{after}");
+}
+
+fn retracted(
+    name: &str,
+    format: Format,
+    before: &str,
+    at: &str,
+    edit: impl FnOnce(String) -> String,
+) -> (Record, String) {
+    let extension = match format {
+        Format::Toml => "toml",
+        Format::Json => "json",
+        Format::Yaml => "yaml",
+    };
+    let file = scratch(name).join(format!("a.{extension}"));
+    fs::write(&file, before).unwrap();
+    let created = applied(target(
+        &file,
+        format,
+        Schema::default(),
+        enforce([(at, text("x"))]),
+        Record::default(),
+    ));
+    let written = String::from_utf8(bytes(&file)).unwrap();
+    fs::write(&file, edit(written)).unwrap();
+
+    let result = applied(target(
+        &file,
+        format,
+        Schema::default(),
+        Declaration::default(),
+        created.record.clone(),
+    ));
+    assert_eq!(result.outcomes.get(&key(at)), Some(&Outcome::Removed));
+    assert_eq!(result.record, Record::default());
+    (created.record, String::from_utf8(bytes(&file)).unwrap())
+}
+
+#[test]
+fn ac37_emptied_container_with_a_comment_on_its_own_line_stays_with_it() {
+    let (_, header) = retracted(
+        "ac37-header",
+        Format::Toml,
+        "other = 1\n",
+        "lints.clippy.todo",
+        |written| written.replace("[lints.clippy]", "[lints.clippy] # keep sorted"),
+    );
+    assert_eq!(
+        header,
+        "other = 1\n\n[lints]\n\n[lints.clippy] # keep sorted\n"
+    );
+
+    let (_, inline) = retracted("ac37-inline", Format::Toml, "", "a.b", |_| {
+        "a = { b = \"x\" } # note\n".to_owned()
+    });
+    assert_eq!(inline, "a = {} # note\n");
+
+    let (_, nested) = retracted("ac37-nested", Format::Toml, "", "a.b.c", |_| {
+        "[a]\nb = { c = \"x\" } # note\n".to_owned()
+    });
+    assert_eq!(nested, "[a]\nb = {} # note\n");
+
+    let (_, jsonc) = retracted("ac37-jsonc", Format::Json, "{\"keep\": 1}", "a.b.c", |_| {
+        "{\"keep\": 1, \"a\": {\"b\": {\"c\": \"x\"}} // note\n}".to_owned()
+    });
+    assert_eq!(jsonc, "{\"keep\": 1, \"a\": {} // note\n}");
+
+    let (_, comma) = retracted("ac37-comma", Format::Json, "{\"keep\": 1}", "a.b", |_| {
+        "{\n  \"a\": {\"b\": \"x\"}, // note\n  \"keep\": 1\n}\n".to_owned()
+    });
+    assert_eq!(comma, "{\n  \"a\": {}, // note\n  \"keep\": 1\n}\n");
+
+    let (_, yaml) = retracted("ac37-yaml", Format::Yaml, "keep: 1\n", "a.b", |_| {
+        "keep: 1\na: # note\n  b: x\n".to_owned()
+    });
+    assert_eq!(yaml, "keep: 1\na: {} # note\n");
+}
+
+#[test]
+fn ac38_emptied_container_written_before_the_tools_first_write_stays() {
+    let (record, header) = retracted(
+        "ac38-header",
+        Format::Toml,
+        "[lints]\n",
+        "lints.clippy.todo",
+        |written| written,
+    );
+    assert_eq!(serialized(&record)["containers"], json!(["lints.clippy"]));
+    assert_eq!(header, "[lints]\n");
+
+    let cases = [
+        ("ac38-inline", Format::Toml, "a = {}\n", "a.b"),
+        ("ac38-json", Format::Json, "{\"deps\": {}}", "deps.x"),
+        ("ac38-yaml", Format::Yaml, "deps: {}\n", "deps.x"),
+    ];
+    for (name, format, before, at) in cases {
+        let (record, after) = retracted(name, format, before, at, |written| written);
+        assert!(record.containers.is_empty(), "{name}: {record:?}");
+        assert_eq!(after, before, "{name}");
+    }
+}
+
+#[test]
+fn ac39_emptied_container_the_tool_created_is_removed_with_its_last_owned_value() {
+    let cases = [
+        ("ac39-toml", Format::Toml, "keep = 1\n"),
+        ("ac39-json", Format::Json, "{\"keep\": 1}"),
+        ("ac39-yaml", Format::Yaml, "keep: 1\n"),
+    ];
+    for (name, format, before) in cases {
+        let (record, after) = retracted(name, format, before, "deps.x", |written| written);
+        assert_eq!(serialized(&record)["containers"], json!(["deps"]), "{name}");
+        assert_eq!(after, before, "{name}");
+    }
 }
