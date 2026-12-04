@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -12,6 +12,10 @@ pub struct Record {
     pub scheme: Scheme,
     /// The recorded units, `Owned` or `Seeded`, sorted by key.
     pub entries: BTreeMap<UnitKey, Entry>,
+    /// The containers the tool created around its entries, by address; a retraction removes
+    /// an emptied container only when it is one of these. Omitted when empty.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub containers: BTreeSet<UnitKey>,
 }
 
 impl<'de> Deserialize<'de> for Record {
@@ -21,17 +25,33 @@ impl<'de> Deserialize<'de> for Record {
             #[serde(default = "Scheme::missing")]
             scheme: Scheme,
             entries: Option<serde_json::Value>,
+            containers: Option<serde_json::Value>,
         }
 
-        let Stored { scheme, entries } = Stored::deserialize(deserializer)?;
-        let entries = match scheme {
+        let Stored {
+            scheme,
+            entries,
+            containers,
+        } = Stored::deserialize(deserializer)?;
+        let (entries, containers) = match scheme {
             Scheme::Meros1 => {
                 let entries = entries.ok_or_else(|| D::Error::missing_field("entries"))?;
-                serde_json::from_value(entries).map_err(D::Error::custom)?
+                let containers = containers
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(D::Error::custom)?;
+                (
+                    serde_json::from_value(entries).map_err(D::Error::custom)?,
+                    containers.unwrap_or_default(),
+                )
             }
-            Scheme::Unknown => BTreeMap::new(),
+            Scheme::Unknown => (BTreeMap::new(), BTreeSet::new()),
         };
-        Ok(Self { scheme, entries })
+        Ok(Self {
+            scheme,
+            entries,
+            containers,
+        })
     }
 }
 
@@ -127,6 +147,7 @@ mod hex {
 #[cfg(test)]
 mod tests {
     use super::{Entry, Record, Scheme};
+    use crate::unit::UnitKey;
 
     const HASH_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const HASH_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
@@ -159,6 +180,21 @@ mod tests {
             let record: Record = serde_json::from_str(unknown).unwrap();
             assert_eq!(record.scheme, Scheme::Unknown, "{unknown}");
         }
+
+        assert!(record.containers.is_empty());
+        let with_containers = format!(
+            r#"{{"scheme":"meros-1","entries":{{"a.b":{{"owned":"{HASH_A}"}}}},"containers":["a"]}}"#
+        );
+        let record: Record = serde_json::from_str(&with_containers).unwrap();
+        assert_eq!(
+            record
+                .containers
+                .iter()
+                .map(UnitKey::as_str)
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+        assert_eq!(serde_json::to_string(&record).unwrap(), with_containers);
 
         let long_hash =
             format!(r#"{{"scheme":"meros-2","entries":{{"a":{{"owned":"{HASH_A}{HASH_B}"}}}}}}"#);

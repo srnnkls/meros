@@ -61,6 +61,7 @@ impl Declaration {
         let empty = Document {
             value: Value::Map(BTreeMap::new()),
             commented: BTreeSet::new(),
+            annotated: BTreeSet::new(),
             duplicated: BTreeSet::new(),
         };
         let mut walk = Walk::new(schema, &empty, format);
@@ -87,6 +88,10 @@ impl FromIterator<(Path, Value, Policy)> for Declaration {
 pub struct UnitKey(String);
 
 impl UnitKey {
+    pub(crate) fn of(path: &Path) -> Self {
+        Self(path.to_string())
+    }
+
     /// The key's canonical text.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -865,6 +870,7 @@ mod tests {
         Document {
             value,
             commented: BTreeSet::new(),
+            annotated: BTreeSet::new(),
             duplicated: BTreeSet::new(),
         }
     }

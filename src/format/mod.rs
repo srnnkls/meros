@@ -18,12 +18,14 @@ pub enum Format {
     Yaml,
 }
 
-/// A parsed target document, the compound values holding a comment inside them, and the
-/// map keys appearing more than once, which `value` holds only once.
+/// A parsed target document, the compound values holding a comment inside them, the values
+/// whose own line holds a comment, and the map keys appearing more than once, which `value`
+/// holds only once.
 #[derive(Debug, Clone)]
 pub(crate) struct Document {
     pub(crate) value: Value,
     pub(crate) commented: BTreeSet<Vec<Step>>,
+    pub(crate) annotated: BTreeSet<Vec<Step>>,
     pub(crate) duplicated: BTreeSet<Vec<Step>>,
 }
 

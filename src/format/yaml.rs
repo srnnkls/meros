@@ -8,15 +8,18 @@ use super::{Document, Edit, Step};
 use crate::error::{FormatError, YamlFeature};
 use crate::value::Value;
 
-/// The document as a value with the compound values holding a comment inside them;
-/// duplicate keys make it unsupported, so it marks none.
+/// The document as a value with the compound values holding a comment inside them and the
+/// values whose first line ends in a comment; duplicate keys make it unsupported, so it
+/// marks none.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Document, FormatError> {
     let root = read(bytes)?;
     let mut commented = BTreeSet::new();
-    mark(&root, &mut Vec::new(), &mut commented);
+    let mut annotated = BTreeSet::new();
+    mark(&root, &mut Vec::new(), &mut commented, &mut annotated);
     Ok(Document {
         value: root.node.into_value(),
         commented,
+        annotated,
         duplicated: BTreeSet::new(),
     })
 }
@@ -166,16 +169,24 @@ fn assign(entry: &mut Entry, comments: &mut impl Iterator<Item = Comments>) {
 }
 
 /// Whether `entry` holds a comment, marking each compound value at or below `at` that
-/// holds one inside it.
-fn mark(entry: &Entry, at: &mut Vec<Step>, commented: &mut BTreeSet<Vec<Step>>) -> bool {
+/// holds one inside it, and each value whose first line ends in one as annotated.
+fn mark(
+    entry: &Entry,
+    at: &mut Vec<Step>,
+    commented: &mut BTreeSet<Vec<Step>>,
+    annotated: &mut BTreeSet<Vec<Step>>,
+) -> bool {
     let mut inside = false;
     for (step, child) in entry.node.children() {
         at.push(step);
-        inside |= mark(child, at, commented);
+        inside |= mark(child, at, commented, annotated);
         at.pop();
     }
     if inside {
         commented.insert(at.clone());
+    }
+    if !entry.comments.trailing.is_empty() {
+        annotated.insert(at.clone());
     }
     inside || !entry.comments.is_empty()
 }

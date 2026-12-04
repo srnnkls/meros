@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::error::AdoptError;
@@ -30,9 +30,12 @@ pub fn adopt(
             file: file.to_owned(),
         })?;
     let target = &read.target;
-    let mut entries = match target.record.scheme {
-        Scheme::Meros1 => target.record.entries.clone(),
-        Scheme::Unknown => BTreeMap::new(),
+    let (mut entries, containers) = match target.record.scheme {
+        Scheme::Meros1 => (
+            target.record.entries.clone(),
+            target.record.containers.clone(),
+        ),
+        Scheme::Unknown => (BTreeMap::new(), BTreeSet::new()),
     };
     if let FileState::Present { document, .. } = &read.file {
         for unit in derive(&target.schema, &target.declaration, document, target.format) {
@@ -57,5 +60,6 @@ pub fn adopt(
     Ok(Record {
         scheme: Scheme::Meros1,
         entries,
+        containers,
     })
 }
