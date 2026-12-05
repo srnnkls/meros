@@ -1381,10 +1381,7 @@ fn ac37_emptied_container_with_a_comment_on_its_own_line_stays_with_it() {
         "lints.clippy.todo",
         |written| written.replace("[lints.clippy]", "[lints.clippy] # keep sorted"),
     );
-    assert_eq!(
-        header,
-        "other = 1\n\n[lints]\n\n[lints.clippy] # keep sorted\n"
-    );
+    assert_eq!(header, "other = 1\n\n[lints.clippy] # keep sorted\n");
 
     let (_, inline) = retracted("ac37-inline", Format::Toml, "", "a.b", |_| {
         "a = { b = \"x\" } # note\n".to_owned()
@@ -1448,4 +1445,21 @@ fn ac39_emptied_container_the_tool_created_is_removed_with_its_last_owned_value(
         assert_eq!(serialized(&record)["containers"], json!(["deps"]), "{name}");
         assert_eq!(after, before, "{name}");
     }
+}
+
+#[test]
+fn ac40_a_parent_table_created_for_a_nested_one_writes_no_header_of_its_own() {
+    let file = scratch("ac40").join("a.toml");
+    fs::write(&file, "[package]\nname = \"a\"\n").unwrap();
+    applied(toml(
+        &file,
+        enforce([
+            ("profile.dist.inherits", text("release")),
+            ("profile.dist.lto", text("thin")),
+        ]),
+        Record::default(),
+    ));
+    let written = String::from_utf8(bytes(&file)).unwrap();
+    assert!(!written.contains("[profile]\n"), "{written}");
+    assert!(written.contains("[profile.dist]\n"), "{written}");
 }

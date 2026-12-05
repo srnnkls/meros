@@ -287,7 +287,11 @@ enum Vacant {
 impl Vacant {
     fn item(self) -> Item {
         match self {
-            Self::Table => Item::Table(Table::new()),
+            Self::Table => {
+                let mut table = Table::new();
+                table.set_implicit(true);
+                Item::Table(table)
+            }
             Self::Tables => Item::ArrayOfTables(ArrayOfTables::new()),
             Self::Array => Item::Value(Toml::Array(Array::new())),
         }
