@@ -148,6 +148,13 @@ impl TargetPlan {
         &self.outcomes
     }
 
+    /// Whether the re-parsed new document differs from the old one only in planned units;
+    /// `apply` refuses a plan with a target that fails it.
+    #[must_use]
+    pub fn verified(&self) -> bool {
+        self.verification == Verification::Verified
+    }
+
     /// The target's non-blocking reports.
     #[must_use]
     pub fn notices(&self) -> &[Notice] {

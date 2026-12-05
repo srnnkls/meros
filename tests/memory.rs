@@ -66,6 +66,7 @@ fn a_plan_of_bytes_applies_one_sides_unit_to_the_others_file() {
     .unwrap();
     let plan = meros::plan(&snapshot, Force::Off).unwrap();
     assert_eq!(plan.conflicts().count(), 0);
+    assert!(plan.targets().all(meros::TargetPlan::verified));
     let (_, written) = plan.documents().next().expect("a new document");
     assert_eq!(
         written,
