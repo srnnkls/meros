@@ -1463,3 +1463,32 @@ fn ac40_a_parent_table_created_for_a_nested_one_writes_no_header_of_its_own() {
     assert!(!written.contains("[profile]\n"), "{written}");
     assert!(written.contains("[profile.dist]\n"), "{written}");
 }
+
+#[test]
+fn ac41_a_forced_empty_map_over_a_table_without_header_writes_the_header() {
+    let file = scratch("ac41").join("a.toml");
+    fs::write(&file, "[package]\nname = \"a\"\n").unwrap();
+    applied(toml(
+        &file,
+        enforce([("profile.dist.lto", text("thin"))]),
+        Record::default(),
+    ));
+
+    let plan = planned(
+        vec![toml(
+            &file,
+            enforce([("profile", map([]))]),
+            Record::default(),
+        )],
+        Force::On,
+    );
+    let result = meros::apply(plan).unwrap().targets.remove(0);
+    assert_eq!(
+        result.outcomes.get(&key("profile")),
+        Some(&Outcome::Forced(ValueCause::ForeignEdit))
+    );
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "[package]\nname = \"a\"\n\n[profile]\n"
+    );
+}
