@@ -190,7 +190,7 @@ fn plan_target(read: &TargetSnapshot, force: Force) -> Result<TargetPlan, PlanEr
     let units = derive(&target.schema, &target.declaration, document, target.format);
     let current: Vec<(&Unit, Option<Vec<Hop>>)> =
         units.iter().map(|unit| (unit, hops(&unit.key))).collect();
-    let mut planner = Planner::new(document, target.format, force, recorded.containers.clone());
+    let mut planner = Planner::new(document, target.format, force, recorded);
     for (unit, hops) in &current {
         let entry = recorded.entries.get(&unit.key).copied();
         planner.unit(unit, hops.as_deref(), entry);
@@ -384,6 +384,9 @@ struct Decide<'a> {
     unit: &'a Unit,
     entry: Option<Entry>,
     commented: bool,
+    /// Whether the value in the unit's place is one the tool wrote when the unit had another
+    /// shape: a container of its recorded units, or a scalar it recorded above the unit.
+    reshaped: bool,
     force: Force,
     format: Format,
 }
@@ -398,6 +401,7 @@ impl Decide<'_> {
             (Some(entry), Current::Present(value)) => {
                 self.hash(value).as_ref() == Some(entry.hash())
             }
+            (None, Current::Present(_)) => self.reshaped,
             _ => false,
         }
     }
@@ -459,6 +463,9 @@ impl Decide<'_> {
         let owned = Some(Entry::Owned { hash: desired });
         match &self.unit.current {
             Current::Duplicated => self.conflict(Cause::Duplicate),
+            Current::UnderScalar | Current::InWrongContainer if self.reshaped => {
+                decision(Outcome::Created, owned, Some(Write::Create(value.clone())))
+            }
             Current::UnderScalar => self.conflict(Cause::ScalarParent),
             Current::InWrongContainer => self.conflict(Cause::WrongContainerKind),
             Current::Present(current) => match self.hash(current) {
@@ -536,6 +543,7 @@ struct Planner<'a> {
     document: &'a Document,
     format: Format,
     force: Force,
+    recorded: &'a BTreeMap<UnitKey, Entry>,
     outcomes: BTreeMap<UnitKey, Outcome>,
     entries: BTreeMap<UnitKey, Entry>,
     replaces: Vec<(Vec<Step>, Value)>,
@@ -547,22 +555,18 @@ struct Planner<'a> {
 }
 
 impl<'a> Planner<'a> {
-    fn new(
-        document: &'a Document,
-        format: Format,
-        force: Force,
-        created: BTreeSet<UnitKey>,
-    ) -> Self {
+    fn new(document: &'a Document, format: Format, force: Force, recorded: &'a Record) -> Self {
         Self {
             document,
             format,
             force,
+            recorded: &recorded.entries,
             outcomes: BTreeMap::new(),
             entries: BTreeMap::new(),
             replaces: Vec::new(),
             creates: Vec::new(),
             removals: Vec::new(),
-            created,
+            created: recorded.containers.clone(),
             unresolved: false,
         }
     }
@@ -573,10 +577,26 @@ impl<'a> Planner<'a> {
             &located,
             Some(Located::Present(steps, _)) if self.document.commented.contains(steps)
         );
+        let reshaped = entry.is_none()
+            && match (&located, hops) {
+                (Some(Located::Present(at, value)), Some(hops)) => {
+                    self.recorded_within(&unit.key, hops, at, value)
+                }
+                (Some(Located::Missing { steps, found, .. }), Some(hops))
+                    if matches!(
+                        unit.current,
+                        Current::UnderScalar | Current::InWrongContainer
+                    ) =>
+                {
+                    self.recorded_scalar(&hops[..*found], steps)
+                }
+                _ => false,
+            };
         let decision = Decide {
             unit,
             entry,
             commented,
+            reshaped,
             force: self.force,
             format: self.format,
         }
@@ -597,6 +617,11 @@ impl<'a> Planner<'a> {
             (Write::Remove, Some(Located::Present(at, _)), Some(hops)) => {
                 self.removals.push((hops.to_vec(), at));
             }
+            (Write::Create(value), Some(Located::Missing { steps, found, .. }), Some(hops))
+                if reshaped =>
+            {
+                self.reshape(steps, hops, found, value);
+            }
             (
                 Write::Create(value),
                 Some(Located::Missing {
@@ -616,6 +641,71 @@ impl<'a> Planner<'a> {
             }
             _ => self.unresolved = true,
         }
+    }
+
+    /// Whether `value`, at `at`, is a container the tool created that holds nothing but
+    /// units it owns as recorded: what the tool wrote when the unit had another shape.
+    fn recorded_within(&self, key: &UnitKey, outer: &[Hop], at: &[Step], value: &Value) -> bool {
+        if !self.created.contains(key) {
+            return false;
+        }
+        let owned: Vec<Vec<Step>> = self
+            .recorded
+            .iter()
+            .filter(|(_, entry)| matches!(entry, Entry::Owned { .. }))
+            .filter_map(|(inner, entry)| {
+                let inner = hops(inner)?;
+                if inner.len() <= outer.len() || !inner.starts_with(outer) {
+                    return None;
+                }
+                match locate(&self.document.value, &inner, self.format) {
+                    Located::Present(steps, held)
+                        if canonical_hash(held, self.format).ok().as_ref()
+                            == Some(entry.hash()) =>
+                    {
+                        steps.strip_prefix(at).map(<[Step]>::to_vec)
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        let owned: Vec<&[Step]> = owned.iter().map(Vec::as_slice).collect();
+        !owned.is_empty() && !remains(value, &owned)
+    }
+
+    /// Whether the scalar at `steps`, where `outer` leads, is one the tool owns as recorded.
+    fn recorded_scalar(&self, outer: &[Hop], steps: &[Step]) -> bool {
+        let held = value_at(&self.document.value, steps);
+        let entry = address(outer).and_then(|key| self.recorded.get(&key));
+        match (held, entry) {
+            (Some(held), Some(Entry::Owned { hash }))
+                if !matches!(held, Value::Map(_) | Value::List(_)) =>
+            {
+                canonical_hash(held, self.format).ok().as_ref() == Some(hash)
+            }
+            _ => false,
+        }
+    }
+
+    /// Replaces the scalar the tool owns at `at` with the container the units below it build,
+    /// `value` at `hops` past the first `found`.
+    fn reshape(&mut self, at: Vec<Step>, hops: &[Hop], found: usize, value: Value) {
+        self.created.extend(address(&hops[..found]));
+        let rest = &hops[found..];
+        let index = self
+            .replaces
+            .iter()
+            .position(|(held, _)| *held == at)
+            .unwrap_or_else(|| {
+                let empty = if rest.first().is_some_and(Hop::in_list) {
+                    Value::List(Vec::new())
+                } else {
+                    Value::Map(BTreeMap::new())
+                };
+                self.replaces.push((at, empty));
+                self.replaces.len() - 1
+            });
+        insert(&mut self.replaces[index].1, rest, value);
     }
 
     /// The created containers some recorded entry still lies in.
