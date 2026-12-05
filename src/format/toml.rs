@@ -187,7 +187,12 @@ fn replace(document: &mut Item, at: &[Step], value: &Value) -> Option<()> {
     let leading = match (&mut *item, value) {
         (Item::Table(table), Value::Map(members)) => {
             table.clear();
-            return fill(table, members);
+            fill(table, members)?;
+            if table.is_empty() {
+                table.set_implicit(false);
+                table.set_dotted(false);
+            }
+            return Some(());
         }
         (Item::Value(old), _) => {
             let decor = old.decor().clone();
