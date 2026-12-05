@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::de::Error;
+use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::comment::Comment;
 use crate::unit::UnitKey;
 
 /// What the tool last wrote in one file; the caller stores it.
@@ -16,6 +17,10 @@ pub struct Record {
     /// an emptied container only when it is one of these. Omitted when empty.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub containers: BTreeSet<UnitKey>,
+    /// The comments the tool wrote, by the unit they sit in, relative to it. Omitted when
+    /// empty.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub comments: BTreeMap<UnitKey, Vec<Comment>>,
 }
 
 impl<'de> Deserialize<'de> for Record {
@@ -26,32 +31,40 @@ impl<'de> Deserialize<'de> for Record {
             scheme: Scheme,
             entries: Option<serde_json::Value>,
             containers: Option<serde_json::Value>,
+            comments: Option<serde_json::Value>,
+        }
+
+        fn optional<T: Default + DeserializeOwned, E: Error>(
+            value: Option<serde_json::Value>,
+        ) -> Result<T, E> {
+            value
+                .map(serde_json::from_value)
+                .transpose()
+                .map(Option::unwrap_or_default)
+                .map_err(E::custom)
         }
 
         let Stored {
             scheme,
             entries,
             containers,
+            comments,
         } = Stored::deserialize(deserializer)?;
-        let (entries, containers) = match scheme {
+        match scheme {
             Scheme::Meros1 => {
                 let entries = entries.ok_or_else(|| D::Error::missing_field("entries"))?;
-                let containers = containers
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(D::Error::custom)?;
-                (
-                    serde_json::from_value(entries).map_err(D::Error::custom)?,
-                    containers.unwrap_or_default(),
-                )
+                Ok(Self {
+                    scheme,
+                    entries: serde_json::from_value(entries).map_err(D::Error::custom)?,
+                    containers: optional(containers)?,
+                    comments: optional(comments)?,
+                })
             }
-            Scheme::Unknown => (BTreeMap::new(), BTreeSet::new()),
-        };
-        Ok(Self {
-            scheme,
-            entries,
-            containers,
-        })
+            Scheme::Unknown => Ok(Self {
+                scheme,
+                ..Self::default()
+            }),
+        }
     }
 }
 

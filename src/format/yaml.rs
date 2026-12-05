@@ -4,7 +4,8 @@ use std::ops::Range;
 
 use saphyr_parser::{Event, Parser, ScalarStyle, Span, StrInput, Tag};
 
-use super::{Document, Edit, Step};
+use super::{Document, Edit, Notes, Step, body};
+use crate::comment::Slot;
 use crate::error::{FormatError, YamlFeature};
 use crate::value::Value;
 
@@ -16,11 +17,14 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Document, FormatError> {
     let mut commented = BTreeSet::new();
     let mut annotated = BTreeSet::new();
     mark(&root, &mut Vec::new(), &mut commented, &mut annotated);
+    let mut notes = BTreeMap::new();
+    note(&root, &mut Vec::new(), &mut notes);
     Ok(Document {
         value: root.node.into_value(),
         commented,
         annotated,
         duplicated: BTreeSet::new(),
+        notes,
     })
 }
 
@@ -191,6 +195,36 @@ fn mark(
     inside || !entry.comments.is_empty()
 }
 
+/// Notes the comments of `entry` and of every entry inside it by position; comment lines
+/// below an entry count as loose in its parent.
+fn note(entry: &Entry, at: &mut Vec<Step>, notes: &mut BTreeMap<Vec<Step>, Notes>) {
+    let mut loose = 0;
+    for (step, child) in entry.node.children() {
+        loose += child.comments.below.len();
+        at.push(step);
+        note(child, at, notes);
+        at.pop();
+    }
+    let mut trailing = entry
+        .comments
+        .trailing
+        .iter()
+        .map(|comment| body(comment, "#"));
+    let found = Notes {
+        above: entry
+            .comments
+            .above
+            .iter()
+            .map(|comment| body(comment, "#").to_owned())
+            .collect(),
+        trailing: trailing.next().map(str::to_owned),
+        loose: loose + trailing.count(),
+    };
+    if found != Notes::default() {
+        notes.insert(at.clone(), found);
+    }
+}
+
 fn syntax(error: impl Display) -> FormatError {
     FormatError::Syntax {
         message: error.to_string(),
@@ -348,7 +382,10 @@ impl<'input> Reader<'input> {
                 .iter()
                 .rposition(|start| *start < position)
                 .filter(|_| !alone);
-            let above = self.starts.iter().position(|start| *start >= position);
+            let above = match self.starts.iter().position(|start| *start >= position) {
+                Some(0) if self.starts.get(1) == self.starts.first() => Some(1),
+                above => above,
+            };
             match (trailed, above) {
                 (Some(entry), _) => comments[entry].trailing.push(text),
                 (None, Some(entry)) => comments[entry].above.push(text),
@@ -636,6 +673,29 @@ fn apply(root: &mut Entry, edit: &Edit) -> Option<()> {
         Edit::Replace { at, value } => replace(locate(root, at)?, encode(value)?),
         Edit::Create { at, value } => create(root, at, encode(value)?)?,
         Edit::Remove { at } => remove(root, at)?,
+        Edit::Uncomment { at, slot, text } => {
+            let comments = &mut locate(root, at)?.comments;
+            let lines = match slot {
+                Slot::Above => &mut comments.above,
+                Slot::Trailing => &mut comments.trailing,
+            };
+            if let Some(index) = lines.iter().position(|line| body(line, "#") == text) {
+                lines.remove(index);
+            }
+        }
+        Edit::Comment { at, slot, text } => {
+            let comments = &mut locate(root, at)?.comments;
+            let line = if text.is_empty() {
+                "#".to_owned()
+            } else {
+                format!("# {text}")
+            };
+            match slot {
+                Slot::Above => comments.above.push(line),
+                Slot::Trailing if comments.trailing.is_empty() => comments.trailing.push(line),
+                Slot::Trailing => {}
+            }
+        }
     }
     Some(())
 }
@@ -872,8 +932,9 @@ fn child<'a>(node: &'a mut Node, step: &Step) -> Option<&'a mut Entry> {
 mod tests {
     use std::collections::BTreeMap;
 
+    use crate::comment::Slot;
     use crate::error::{FormatError, YamlFeature};
-    use crate::format::{self, Edit, Format, Step};
+    use crate::format::{self, Edit, Format, Notes, Step};
     use crate::value::{Datetime, Value};
 
     fn at(keys: &[&str]) -> Vec<Step> {
@@ -1345,6 +1406,77 @@ hollow:
                 }],
             ),
             "l: flat\n# pin a\nz: 1\n",
+        );
+    }
+
+    #[test]
+    fn parse_notes_the_comments_beside_each_value() {
+        let document = format::parse(
+            Format::Yaml,
+            b"steps:\n  # check out\n  - uses: a@1 # v1\n    with:\n      depth: 1\n  - run: x\n  # stray\nl:\n  - b #pin\n",
+        )
+        .unwrap();
+        let notes = |above: &[&str], trailing: Option<&str>, loose| Notes {
+            above: above.iter().map(|line| (*line).to_owned()).collect(),
+            trailing: trailing.map(str::to_owned),
+            loose,
+        };
+        assert_eq!(
+            document.notes,
+            BTreeMap::from([
+                (element(&["steps"], 0), notes(&["check out"], None, 0)),
+                (
+                    [element(&["steps"], 0), at(&["uses"])].concat(),
+                    notes(&[], Some("v1"), 0)
+                ),
+                (at(&["l"]), notes(&["stray"], None, 0)),
+                (element(&["l"], 0), notes(&[], Some("pin"), 0)),
+            ])
+        );
+        let leading = format::parse(Format::Yaml, b"# the name\nname: x\n").unwrap();
+        assert_eq!(
+            leading.notes,
+            BTreeMap::from([(at(&["name"]), notes(&["the name"], None, 0))]),
+            "a comment above the first key is the key's"
+        );
+    }
+
+    #[test]
+    fn edit_takes_out_and_puts_in_comments_beside_values() {
+        let uses = [element(&["steps"], 0), at(&["uses"])].concat();
+        let comment = |at: &[Step], slot, text: &str| Edit::Comment {
+            at: at.to_vec(),
+            slot,
+            text: text.to_owned(),
+        };
+        let uncomment = |at: &[Step], slot, text: &str| Edit::Uncomment {
+            at: at.to_vec(),
+            slot,
+            text: text.to_owned(),
+        };
+        let source = "steps:\n  # mine\n  - uses: a@1 # v1\n";
+        assert_eq!(
+            edited(
+                source,
+                &[
+                    uncomment(&uses, Slot::Trailing, "v1"),
+                    comment(&uses, Slot::Trailing, "v2"),
+                    comment(&element(&["steps"], 0), Slot::Above, "check out"),
+                ],
+            ),
+            "steps:\n  # mine\n  # check out\n  - uses: a@1 # v2\n",
+        );
+        assert_eq!(
+            edited(source, &[comment(&uses, Slot::Trailing, "v2")]),
+            source,
+            "a held trailing comment stays",
+        );
+        assert_eq!(
+            edited(
+                source,
+                &[uncomment(&element(&["steps"], 0), Slot::Above, "mine")]
+            ),
+            "steps:\n  - uses: a@1 # v1\n",
         );
     }
 

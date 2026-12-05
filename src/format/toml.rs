@@ -5,7 +5,8 @@ use toml_edit::{
     Array, ArrayOfTables, Decor, DocumentMut, InlineTable, Item, Key, RawString, Table, TableLike,
 };
 
-use super::{Document, Edit, Step};
+use super::{Document, Edit, Notes, Step, body};
+use crate::comment::Slot;
 use crate::error::FormatError;
 use crate::value::{Datetime, Value};
 
@@ -13,13 +14,16 @@ type Toml = toml_edit::Value;
 
 pub(crate) fn parse(bytes: &[u8]) -> Result<Document, FormatError> {
     let mut reader = Reader::default();
-    let (value, _) = reader.item(document(bytes)?.as_item());
+    let document = document(bytes)?;
+    let (value, _) = reader.item(document.as_item());
+    reader.loose(&[], document.trailing().as_str().unwrap_or_default());
     Ok(Document {
         value,
         commented: reader.commented,
         annotated: reader.annotated,
         // TOML rejects duplicate keys while parsing.
         duplicated: BTreeSet::new(),
+        notes: reader.notes,
     })
 }
 
@@ -56,9 +60,30 @@ struct Reader {
     at: Vec<Step>,
     commented: BTreeSet<Vec<Step>>,
     annotated: BTreeSet<Vec<Step>>,
+    notes: BTreeMap<Vec<Step>, Notes>,
 }
 
 impl Reader {
+    /// Notes the comment lines of `prefix` above the value at `at`, and the comment of `tail`
+    /// ending its line.
+    fn note(&mut self, at: &[Step], prefix: &str, tail: &str) {
+        let above: Vec<String> = above(prefix).map(str::to_owned).collect();
+        let trailing = trailing(tail).map(str::to_owned);
+        if !above.is_empty() || trailing.is_some() {
+            let notes = self.notes.entry(at.to_vec()).or_default();
+            notes.above = above;
+            notes.trailing = trailing;
+        }
+    }
+
+    /// Counts the comments in `text` as loose in the value at `at`.
+    fn loose(&mut self, at: &[Step], text: &str) {
+        let count = text.matches('#').count();
+        if count > 0 {
+            self.notes.entry(at.to_vec()).or_default().loose += count;
+        }
+    }
+
     fn item(&mut self, item: &Item) -> (Value, bool) {
         match item {
             Item::Value(value) => self.value(value),
@@ -71,6 +96,12 @@ impl Reader {
                 let mut elements = Vec::new();
                 for (index, table) in tables.iter().enumerate() {
                     let (element, commented) = self.within(Step::Index(index), |reader| {
+                        let at = reader.at.clone();
+                        reader.note(
+                            &at,
+                            text(table.decor().prefix()),
+                            text(table.decor().suffix()),
+                        );
                         let (members, inside) = reader.entries(table);
                         reader.mark(members, inside)
                     });
@@ -102,6 +133,17 @@ impl Reader {
                 let mut inside = commented_raw(array.trailing());
                 let mut elements = Vec::new();
                 for (index, element) in array.iter().enumerate() {
+                    let prefix = text(element.decor().prefix());
+                    let (opening, prefix) = prefix.split_once('\n').unwrap_or((prefix, ""));
+                    let at = [self.at.as_slice(), &[Step::Index(index)]].concat();
+                    let (tail, rest) = tail(array, index)
+                        .and_then(|tail| tail.split_once('\n'))
+                        .unwrap_or_default();
+                    self.note(&at, prefix, tail);
+                    self.loose(&at, rest);
+                    if index == 0 {
+                        self.loose(&self.at.clone(), opening);
+                    }
                     let (element_value, commented) =
                         self.within(Step::Index(index), |reader| reader.value(element));
                     inside |= commented || commented_decor(element.decor());
@@ -136,6 +178,30 @@ impl Reader {
                 Item::Table(table) => table.decor().suffix(),
                 Item::ArrayOfTables(_) | Item::None => None,
             };
+            let at = [self.at.as_slice(), &[Step::Key(key.to_owned())]].concat();
+            let leaf = table.key(key).map(Key::leaf_decor);
+            match item {
+                Item::Value(value) => {
+                    self.note(
+                        &at,
+                        text(leaf.and_then(Decor::prefix)),
+                        text(value.decor().suffix()),
+                    );
+                    self.loose(&at, text(value.decor().prefix()));
+                }
+                Item::Table(table) => {
+                    self.note(
+                        &at,
+                        text(table.decor().prefix()),
+                        text(table.decor().suffix()),
+                    );
+                }
+                Item::ArrayOfTables(_) | Item::None => {}
+            }
+            if let Some(key) = table.key(key) {
+                self.loose(&at, text(key.dotted_decor().prefix()));
+                self.loose(&at, text(key.dotted_decor().suffix()));
+            }
             let (member, commented) = self.within(Step::Key(key.to_owned()), |reader| {
                 if own_line.is_some_and(commented_raw) {
                     reader.annotated.insert(reader.at.clone());
@@ -176,10 +242,248 @@ fn commented_raw(raw: &RawString) -> bool {
 
 fn apply(document: &mut DocumentMut, edit: &Edit) -> Option<()> {
     match edit {
-        Edit::Replace { at, value } => replace(document.as_item_mut(), at, value),
+        Edit::Replace { at, value } => merge(document, at, value),
         Edit::Create { at, value } => create(document.as_item_mut(), at, value),
         Edit::Remove { at } => remove(document, at),
+        Edit::Uncomment { at, slot, text } => rewrite(document, at, *slot, |held| match slot {
+            Slot::Above => take_above(held, text),
+            Slot::Trailing => take_trailing(held, text),
+        }),
+        Edit::Comment { at, slot, text } => rewrite(document, at, *slot, |held| match slot {
+            Slot::Above => put_above(held, text),
+            Slot::Trailing => put_trailing(held, text),
+        }),
     }
+}
+
+/// Rewrites the text holding the comments in `slot` beside the value at `at` by `change`: a
+/// key's or table header's prefix and its value's or header's suffix, and in a multi-line
+/// array an element's lines above it and the rest of its line after its comma.
+fn rewrite(
+    document: &mut DocumentMut,
+    at: &[Step],
+    slot: Slot,
+    change: impl FnOnce(&str) -> String,
+) -> Option<()> {
+    let (last, parents) = at.split_last()?;
+    match (locate(document.as_item_mut(), parents)?, last) {
+        (Item::ArrayOfTables(tables), Step::Index(index)) => {
+            rewrite_decor(tables.get_mut(*index)?.decor_mut(), slot, change);
+        }
+        (Item::Value(Toml::Array(array)), Step::Index(index)) => {
+            rewrite_element(array, *index, slot, change);
+        }
+        (parent, Step::Key(key)) => {
+            let table = parent.as_table_like_mut()?;
+            match (slot, table.get(key)?.is_value()) {
+                (Slot::Above, true) => {
+                    let mut key = table.key_mut(key)?;
+                    let decor = key.leaf_decor_mut();
+                    let prefix = change(text(decor.prefix()));
+                    decor.set_prefix(prefix);
+                }
+                (Slot::Trailing, true) => {
+                    let decor = table.get_mut(key)?.as_value_mut()?.decor_mut();
+                    let suffix = change(text(decor.suffix()));
+                    decor.set_suffix(suffix);
+                }
+                (_, false) => {
+                    if let Some(table) = table.get_mut(key)?.as_table_mut() {
+                        rewrite_decor(table.decor_mut(), slot, change);
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn rewrite_decor(decor: &mut Decor, slot: Slot, change: impl FnOnce(&str) -> String) {
+    match slot {
+        Slot::Above => {
+            let prefix = change(text(decor.prefix()));
+            decor.set_prefix(prefix);
+        }
+        Slot::Trailing => {
+            let suffix = change(text(decor.suffix()));
+            decor.set_suffix(suffix);
+        }
+    }
+}
+
+/// Rewrites an element's comments where the array spans lines: the lines above it open its
+/// prefix after a line break, and the rest of its line opens the next element's prefix or the
+/// array's trailing text.
+fn rewrite_element(
+    array: &mut Array,
+    index: usize,
+    slot: Slot,
+    change: impl FnOnce(&str) -> String,
+) {
+    let held = match slot {
+        Slot::Above => array
+            .get(index)
+            .map(|element| text(element.decor().prefix())),
+        Slot::Trailing => tail(array, index),
+    };
+    let Some((line, rest)) = held.and_then(|held| held.split_once('\n')) else {
+        return;
+    };
+    let changed = match slot {
+        Slot::Above => format!("{line}\n{}", change(rest)),
+        Slot::Trailing => format!("{}\n{rest}", change(line)),
+    };
+    let own = array
+        .get(index)
+        .is_some_and(|element| text(element.decor().suffix()).contains('\n'));
+    match (slot, own, array.get_mut(index + 1)) {
+        (Slot::Above, ..) => {
+            if let Some(element) = array.get_mut(index) {
+                element.decor_mut().set_prefix(changed);
+            }
+        }
+        (Slot::Trailing, true, _) => {
+            if let Some(element) = array.get_mut(index) {
+                element.decor_mut().set_suffix(changed);
+            }
+        }
+        (Slot::Trailing, false, Some(next)) => next.decor_mut().set_prefix(changed),
+        (Slot::Trailing, false, None) => array.set_trailing(changed),
+    }
+}
+
+/// The text holding the rest of an element's line in a multi-line array: its own suffix when
+/// no comma follows it, else what follows its comma, the next element's prefix or the array's
+/// trailing text.
+fn tail(array: &Array, index: usize) -> Option<&str> {
+    let element = array.get(index)?;
+    let own = text(element.decor().suffix());
+    Some(if own.contains('\n') {
+        own
+    } else {
+        array.get(index + 1).map_or_else(
+            || array.trailing().as_str().unwrap_or_default(),
+            |next| text(next.decor().prefix()),
+        )
+    })
+}
+
+/// The comment lines of a prefix, each line holding a comment alone.
+fn above(prefix: &str) -> impl Iterator<Item = &str> {
+    prefix.lines().filter_map(|line| {
+        let line = line.trim();
+        line.starts_with('#').then(|| body(line, "#"))
+    })
+}
+
+/// The comment the text after a value on its line holds.
+fn trailing(tail: &str) -> Option<&str> {
+    tail.find('#')
+        .map(|start| body(tail[start..].trim_end(), "#"))
+}
+
+fn comment_line(text: &str) -> String {
+    if text.is_empty() {
+        "#".to_owned()
+    } else {
+        format!("# {text}")
+    }
+}
+
+/// `prefix` with the comment line `text` last above its value, at the value's indentation.
+fn put_above(prefix: &str, text: &str) -> String {
+    let (lines, indentation) = prefix
+        .rfind('\n')
+        .map_or(("", prefix), |end| prefix.split_at(end + 1));
+    format!("{lines}{indentation}{}\n{indentation}", comment_line(text))
+}
+
+/// `prefix` without its first comment line `text`.
+fn take_above(prefix: &str, text: &str) -> String {
+    let mut taken = false;
+    prefix
+        .split_inclusive('\n')
+        .filter(|line| {
+            let it = !taken && line.trim().starts_with('#') && body(line.trim(), "#") == text;
+            taken |= it;
+            !it
+        })
+        .collect()
+}
+
+/// `tail` ending in the comment `text`, unless it holds a comment.
+fn put_trailing(tail: &str, text: &str) -> String {
+    if tail.contains('#') {
+        tail.to_owned()
+    } else {
+        format!("{} {}", tail.trim_end(), comment_line(text))
+    }
+}
+
+/// `tail` without its comment when that is `text`.
+fn take_trailing(tail: &str, text: &str) -> String {
+    match tail.find('#') {
+        Some(start) if body(tail[start..].trim_end(), "#") == text => {
+            tail[..start].trim_end().to_owned()
+        }
+        _ => tail.to_owned(),
+    }
+}
+
+/// Replaces the value at `at` entry by entry where it and `value` are both tables or both
+/// lists: a key or position both hold keeps its comments and formatting, one only the old value
+/// holds goes as a removal does, and one only `value` holds comes as a create does.
+fn merge(document: &mut DocumentMut, at: &[Step], value: &Value) -> Option<()> {
+    let held: Option<Vec<Step>> = match (&*locate(document.as_item_mut(), at)?, value) {
+        (item, Value::Map(_)) if item.is_table_like() => Some(
+            item.as_table_like()?
+                .iter()
+                .map(|(key, _)| Step::Key(key.to_owned()))
+                .collect(),
+        ),
+        (Item::Value(Toml::Array(array)), Value::List(_)) => {
+            Some((0..array.len()).map(Step::Index).collect())
+        }
+        (Item::ArrayOfTables(tables), Value::List(elements))
+            if !elements.is_empty()
+                && elements
+                    .iter()
+                    .all(|element| matches!(element, Value::Map(_))) =>
+        {
+            Some((0..tables.len()).map(Step::Index).collect())
+        }
+        _ => None,
+    };
+    let Some(held) = held else {
+        return replace(document.as_item_mut(), at, value);
+    };
+    let entries: Vec<(Step, &Value)> = match value {
+        Value::Map(members) => members
+            .iter()
+            .map(|(key, member)| (Step::Key(key.clone()), member))
+            .collect(),
+        Value::List(elements) => elements
+            .iter()
+            .enumerate()
+            .map(|(index, element)| (Step::Index(index), element))
+            .collect(),
+        _ => return None,
+    };
+    let below = |step: &Step| [at, std::slice::from_ref(step)].concat();
+    for step in held.iter().rev() {
+        if entries.iter().all(|(entry, _)| entry != step) {
+            remove(document, &below(step))?;
+        }
+    }
+    for (step, entry) in entries {
+        if held.contains(&step) {
+            merge(document, &below(&step), entry)?;
+        } else {
+            create(document.as_item_mut(), &below(&step), entry)?;
+        }
+    }
+    Some(())
 }
 
 fn replace(document: &mut Item, at: &[Step], value: &Value) -> Option<()> {
@@ -666,8 +970,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{edit, parse};
+    use crate::comment::Slot;
     use crate::error::FormatError;
-    use crate::format::{self, Edit, Format, Step};
+    use crate::format::{self, Edit, Format, Notes, Step};
     use crate::value::{Datetime, Value};
 
     fn at(keys: &[&str]) -> Vec<Step> {
@@ -695,6 +1000,92 @@ mod tests {
 
     fn edited(source: &str, edits: &[Edit]) -> String {
         String::from_utf8(edit(source.as_bytes(), edits).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn parse_notes_the_comments_beside_each_value() {
+        let document = format::parse(
+            Format::Toml,
+            b"# the name\nname = \"x\" # shown\nrun = [\n  # first\n  \"a\", # pin\n  \"b\" # last\n]\n\n# lints\n[lints] # all\nrust = 1\n",
+        )
+        .unwrap();
+        let notes = |above: &[&str], trailing: Option<&str>| Notes {
+            above: above.iter().map(|line| (*line).to_owned()).collect(),
+            trailing: trailing.map(str::to_owned),
+            loose: 0,
+        };
+        let element = |index| [at(&["run"]), vec![Step::Index(index)]].concat();
+        assert_eq!(
+            document.notes,
+            BTreeMap::from([
+                (at(&["name"]), notes(&["the name"], Some("shown"))),
+                (element(0), notes(&["first"], Some("pin"))),
+                (element(1), notes(&[], Some("last"))),
+                (at(&["lints"]), notes(&["lints"], Some("all"))),
+            ])
+        );
+    }
+
+    #[test]
+    fn edit_takes_out_and_puts_in_comments_beside_values() {
+        let comment = |at: Vec<Step>, slot, text: &str| Edit::Comment {
+            at,
+            slot,
+            text: text.to_owned(),
+        };
+        let uncomment = |at: Vec<Step>, slot, text: &str| Edit::Uncomment {
+            at,
+            slot,
+            text: text.to_owned(),
+        };
+        let element = |index| [at(&["run"]), vec![Step::Index(index)]].concat();
+        assert_eq!(
+            edited(
+                "# mine\nname = \"x\" # v1\nrun = [\n  \"a\",\n  \"b\",\n]\n\n[lints]\nrust = 1\n",
+                &[
+                    uncomment(at(&["name"]), Slot::Trailing, "v1"),
+                    comment(at(&["name"]), Slot::Trailing, "v2"),
+                    comment(at(&["name"]), Slot::Above, "the name"),
+                    comment(element(0), Slot::Trailing, "pin"),
+                    comment(element(1), Slot::Above, "second"),
+                    comment(element(1), Slot::Trailing, "last"),
+                    comment(at(&["lints"]), Slot::Trailing, "all"),
+                ],
+            ),
+            "# mine\n# the name\nname = \"x\" # v2\nrun = [\n  \"a\", # pin\n  # second\n  \"b\", # last\n]\n\n[lints] # all\nrust = 1\n",
+        );
+        let inline = "run = [\"a\", \"b\"]\n";
+        assert_eq!(
+            edited(inline, &[comment(element(0), Slot::Trailing, "no room")]),
+            inline,
+        );
+    }
+
+    #[test]
+    fn edit_replacing_a_table_or_list_keeps_the_comments_inside_it() {
+        let table = edited(
+            "[lints.rust]\n# never\nunsafe_code = \"forbid\" # see SECURITY.md\n# legacy\nold = \"warn\"\nkeep = 1\n",
+            &[Edit::Replace {
+                at: at(&["lints", "rust"]),
+                value: map([
+                    ("unsafe_code", text("deny")),
+                    ("keep", Value::Integer(1)),
+                    ("new", text("warn")),
+                ]),
+            }],
+        );
+        assert_eq!(
+            table,
+            "[lints.rust]\n# never\nunsafe_code = \"deny\" # see SECURITY.md\n# legacy\nkeep = 1\nnew = \"warn\"\n"
+        );
+        let list = edited(
+            "run = [\n  \"a\", # pin\n  \"b\",\n]\n",
+            &[Edit::Replace {
+                at: at(&["run"]),
+                value: Value::List(vec![text("c"), text("b"), text("d")]),
+            }],
+        );
+        assert_eq!(list, "run = [\n  \"c\", # pin\n  \"b\",\n  \"d\",\n]\n");
     }
 
     #[test]

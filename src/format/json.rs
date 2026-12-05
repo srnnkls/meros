@@ -7,7 +7,8 @@ use jsonc_parser::cst::{
 };
 use serde_json::{Number, Value as Json};
 
-use super::{Document, Edit, Step};
+use super::{Document, Edit, Notes, Step, body};
+use crate::comment::Slot;
 use crate::error::FormatError;
 use crate::value::Value;
 
@@ -22,6 +23,11 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Document, FormatError> {
         commented: reader.commented,
         annotated: reader.annotated,
         duplicated: reader.duplicated,
+        notes: reader
+            .notes
+            .into_iter()
+            .filter(|(_, notes)| *notes != Notes::default())
+            .collect(),
     })
 }
 
@@ -70,12 +76,23 @@ struct Reader {
     commented: BTreeSet<Vec<Step>>,
     annotated: BTreeSet<Vec<Step>>,
     duplicated: BTreeSet<Vec<Step>>,
+    notes: BTreeMap<Vec<Step>, Notes>,
 }
 
 impl Reader {
     fn node(&mut self, node: &CstNode) -> Result<(Value, bool), FormatError> {
         let value = match node {
             CstNode::Container(CstContainerNode::Object(object)) => {
+                self.note(&node.children(), |child| {
+                    let property = child.as_object_prop()?;
+                    let loose = property
+                        .children()
+                        .iter()
+                        .filter(|part| part.is_comment())
+                        .count();
+                    let name = property.name()?.decoded_value().ok()?;
+                    Some((Step::Key(name), loose))
+                });
                 let mut inside = commented(&node.children());
                 let mut members = BTreeMap::new();
                 for property in object.properties() {
@@ -106,6 +123,14 @@ impl Reader {
                 return Ok(self.mark(Value::Map(members), inside));
             }
             CstNode::Container(CstContainerNode::Array(array)) => {
+                let mut index = 0;
+                self.note(&node.children(), |child| {
+                    if child.is_trivia() || child.is_token() {
+                        return None;
+                    }
+                    index += 1;
+                    Some((Step::Index(index - 1), 0))
+                });
                 let mut inside = commented(&node.children());
                 let mut elements = Vec::new();
                 for (index, element) in array.elements().iter().enumerate() {
@@ -125,6 +150,52 @@ impl Reader {
             _ => return Err(syntax(format_args!("unexpected `{node}`"))),
         };
         Ok((value, false))
+    }
+
+    /// Notes the comments among a container's `children`, whose members `member` names with
+    /// the count of comments inside them: a line comment ending a member's line trails it,
+    /// line comments on lines of their own go above the next member, and any other comment
+    /// is loose in the container.
+    fn note(
+        &mut self,
+        children: &[CstNode],
+        mut member: impl FnMut(&CstNode) -> Option<(Step, usize)>,
+    ) {
+        let mut above = Vec::new();
+        let mut line: Option<Vec<Step>> = None;
+        let mut clean = true;
+        let mut loose = 0;
+        for child in children {
+            if let Some((step, inside)) = member(child) {
+                let at = [self.at.as_slice(), &[step]].concat();
+                let notes = self.notes.entry(at.clone()).or_default();
+                notes.above.append(&mut above);
+                notes.loose += inside;
+                line = Some(at);
+                clean = false;
+            } else if child.is_newline() {
+                line = None;
+                clean = true;
+            } else if child.is_comment() {
+                let text = child.to_string();
+                let trailed = line
+                    .as_ref()
+                    .and_then(|at| self.notes.get_mut(at))
+                    .filter(|notes| notes.trailing.is_none());
+                match (text.starts_with("//"), trailed) {
+                    (true, Some(notes)) => notes.trailing = Some(body(&text, "//").to_owned()),
+                    (true, None) if clean => above.push(body(&text, "//").to_owned()),
+                    _ => loose += 1,
+                }
+                clean = false;
+            } else if !child.is_whitespace() {
+                clean = false;
+            }
+        }
+        loose += above.len();
+        if loose > 0 {
+            self.notes.entry(self.at.clone()).or_default().loose += loose;
+        }
     }
 
     fn within<T>(&mut self, step: Step, read: impl FnOnce(&mut Self) -> T) -> T {
@@ -169,8 +240,88 @@ fn apply(root: &CstRootNode, edit: &Edit) -> Option<String> {
         Edit::Replace { at, value } => replace(root, at, encode(value)?)?,
         Edit::Create { at, value } => return create(root, at, encode(value)?),
         Edit::Remove { at } => return remove(root, at),
+        Edit::Uncomment { at, slot, text } => return uncomment(root, at, *slot, text),
+        Edit::Comment { at, slot, text } => return comment(root, at, *slot, text),
     }
     Some(root.to_string())
+}
+
+/// The property or element at `at`, with its key.
+fn member(root: &CstRootNode, at: &[Step]) -> Option<CstNode> {
+    let (last, parents) = at.split_last()?;
+    let parent = locate(root, parents)?;
+    match last {
+        Step::Key(key) => Some(parent.as_object()?.get(key)?.into()),
+        Step::Index(_) => child(&parent, last),
+    }
+}
+
+/// The text of `root` without the line comment `text` in `slot` beside the member at `at`.
+fn uncomment(root: &CstRootNode, at: &[Step], slot: Slot, text: &str) -> Option<String> {
+    let member = member(root, at)?;
+    let is_it = |part: &CstNode| part.is_comment() && body(&part.to_string(), "//") == text;
+    let found = match slot {
+        Slot::Trailing => member
+            .next_siblings()
+            .take_while(|part| !part.is_newline())
+            .find(is_it),
+        Slot::Above => member
+            .previous_siblings()
+            .take_while(CstNode::is_trivia)
+            .find(is_it),
+    };
+    let mut written = root.to_string();
+    let Some(comment) = found else {
+        return Some(written);
+    };
+    let start = offset(&comment);
+    let end = start + comment.to_string().len();
+    let range = match slot {
+        Slot::Trailing => written[..start].trim_end_matches([' ', '\t']).len()..end,
+        Slot::Above => {
+            let line = written[..start]
+                .rfind('\n')
+                .map_or(0, |newline| newline + 1);
+            line..end + usize::from(written[end..].starts_with('\n'))
+        }
+    };
+    written.replace_range(range, "");
+    Some(written)
+}
+
+/// The text of `root` with the line comment `text` in `slot` beside the member at `at`,
+/// unchanged when the member does not start its line or something follows it on its line.
+fn comment(root: &CstRootNode, at: &[Step], slot: Slot, text: &str) -> Option<String> {
+    let member = member(root, at)?;
+    let mut written = root.to_string();
+    let start = offset(&member);
+    let line = written[..start]
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
+    let comment = if text.is_empty() {
+        "//".to_owned()
+    } else {
+        format!("// {text}")
+    };
+    match slot {
+        Slot::Trailing => {
+            let end = member.trailing_comma().map_or_else(
+                || start + member.to_string().len(),
+                |comma| offset(&comma.into()) + 1,
+            );
+            let rest = written[end..].split('\n').next().unwrap_or_default();
+            if rest.trim().is_empty() {
+                written.insert_str(end, &format!(" {comment}"));
+            }
+        }
+        Slot::Above => {
+            let indent = written[line..start].to_owned();
+            if indent.trim().is_empty() {
+                written.insert_str(line, &format!("{indent}{comment}\n"));
+            }
+        }
+    }
+    Some(written)
 }
 
 fn replace(root: &CstRootNode, at: &[Step], value: CstInputValue) -> Option<()> {
@@ -314,12 +465,7 @@ fn offset(node: &CstNode) -> usize {
 }
 
 fn remove(root: &CstRootNode, at: &[Step]) -> Option<String> {
-    let (last, parents) = at.split_last()?;
-    let parent = locate(root, parents)?;
-    let node = match last {
-        Step::Key(key) => parent.as_object()?.get(key)?.into(),
-        Step::Index(_) => child(&parent, last)?,
-    };
+    let node = member(root, at)?;
     if let Some(text) = remove_before_comment(root, &node) {
         return Some(text);
     }
@@ -387,8 +533,9 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::{edit, encodable, parse};
+    use crate::comment::Slot;
     use crate::error::FormatError;
-    use crate::format::{self, Edit, Format, Step};
+    use crate::format::{self, Edit, Format, Notes, Step};
     use crate::value::{Datetime, Value};
 
     fn at(keys: &[&str]) -> Vec<Step> {
@@ -498,6 +645,69 @@ mod tests {
             "deep",
             Value::List(vec![map([("when", datetime)])]),
         )])));
+    }
+
+    #[test]
+    fn parse_notes_the_comments_beside_each_value() {
+        let document = format::parse(
+            Format::Json,
+            b"{\n  // the editor\n  \"editor\": {\n    \"tab\": 2, // two\n    \"wrap\": true /* why */\n  },\n  \"list\": [\n    \"a\", // pin\n    // b next\n    \"b\"\n    // stray\n  ]\n}\n",
+        )
+        .unwrap();
+        let notes = |above: &[&str], trailing: Option<&str>, loose| Notes {
+            above: above.iter().map(|line| (*line).to_owned()).collect(),
+            trailing: trailing.map(str::to_owned),
+            loose,
+        };
+        assert_eq!(
+            document.notes,
+            BTreeMap::from([
+                (at(&["editor"]), notes(&["the editor"], None, 1)),
+                (at(&["editor", "tab"]), notes(&[], Some("two"), 0)),
+                (at(&["list"]), notes(&[], None, 1)),
+                (element(&["list"], 0), notes(&[], Some("pin"), 0)),
+                (element(&["list"], 1), notes(&["b next"], None, 0)),
+            ])
+        );
+    }
+
+    #[test]
+    fn edit_takes_out_and_puts_in_comments_beside_values() {
+        let comment = |at: Vec<Step>, slot, text: &str| Edit::Comment {
+            at,
+            slot,
+            text: text.to_owned(),
+        };
+        let uncomment = |at: Vec<Step>, slot, text: &str| Edit::Uncomment {
+            at,
+            slot,
+            text: text.to_owned(),
+        };
+        let source = "{\n  // mine\n  \"a\": 1, // v1\n  \"b\": [\n    \"x\"\n  ]\n}\n";
+        assert_eq!(
+            edited(
+                source,
+                &[
+                    uncomment(at(&["a"]), Slot::Trailing, "v1"),
+                    uncomment(at(&["a"]), Slot::Above, "mine"),
+                    comment(at(&["a"]), Slot::Trailing, "v2"),
+                    comment(element(&["b"], 0), Slot::Trailing, "pin"),
+                    comment(at(&["b"]), Slot::Above, "the list"),
+                ],
+            ),
+            "{\n  \"a\": 1, // v2\n  // the list\n  \"b\": [\n    \"x\" // pin\n  ]\n}\n",
+        );
+        let inline = "{ \"a\": 1, \"b\": 2 }\n";
+        assert_eq!(
+            edited(
+                inline,
+                &[
+                    comment(at(&["a"]), Slot::Trailing, "no room"),
+                    comment(at(&["b"]), Slot::Above, "no line"),
+                ],
+            ),
+            inline,
+        );
     }
 
     #[test]
