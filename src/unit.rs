@@ -1,5 +1,7 @@
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+
+use indexmap::IndexMap;
+use indexmap::map::Entry;
 
 use serde::{Deserialize, Serialize};
 
@@ -175,7 +177,7 @@ struct Walk<'a> {
     document: &'a Document,
     format: Format,
     steps: Vec<Step>,
-    units: BTreeMap<UnitKey, Unit>,
+    units: IndexMap<UnitKey, Unit>,
     error: Option<DeclarationError>,
 }
 
@@ -186,7 +188,7 @@ impl<'a> Walk<'a> {
             document,
             format,
             steps: Vec::new(),
-            units: BTreeMap::new(),
+            units: IndexMap::new(),
             error: None,
         }
     }
@@ -442,7 +444,7 @@ impl<'a> Walk<'a> {
         let path = Path {
             segments: container.address.clone(),
         };
-        let mut elements: BTreeMap<String, (Current, Option<Declared>)> = BTreeMap::new();
+        let mut elements: IndexMap<String, (Current, Option<Declared>)> = IndexMap::new();
         if let Ok(Value::List(list)) = container.held {
             for element in list {
                 if let Some(json) = element_key(element, self.format) {
@@ -497,7 +499,7 @@ impl<'a> Walk<'a> {
             .to_string();
             (key, address)
         };
-        let mut elements: BTreeMap<String, KeyedElement<'a>> = BTreeMap::new();
+        let mut elements: IndexMap<String, KeyedElement<'a>> = IndexMap::new();
         if let Ok(held) = container.held
             && let Value::List(list) = held
         {
