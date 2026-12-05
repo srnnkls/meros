@@ -118,6 +118,7 @@ fn outcomes(plan: &Plan) -> BTreeMap<UnitKey, Outcome> {
     plan.targets().next().unwrap().outcomes().clone()
 }
 
+#[track_caller]
 fn applied(target: Target) -> AppliedTarget {
     meros::apply(planned(vec![target], Force::Off))
         .unwrap()
@@ -1534,5 +1535,108 @@ fn ac42_new_set_elements_keep_their_declared_order_after_the_held_ones() {
     assert_eq!(
         String::from_utf8(bytes(&file)).unwrap(),
         "run = [\"own\", \"zeta\", \"beta\", \"alpha\"]\n"
+    );
+}
+
+#[test]
+fn ac43_a_value_the_tool_wrote_changes_shape_between_list_and_scalar() {
+    let file = scratch("ac43").join("a.toml");
+    let set = || schema([("run", Identity::Set)]);
+    let listed = || enforce([("run", list([text("build"), text("check")]))]);
+    let joined = || enforce([("run", text("build && check"))]);
+
+    let first = applied(target(
+        &file,
+        Format::Toml,
+        set(),
+        listed(),
+        Record::default(),
+    ));
+    let scalar = applied(target(
+        &file,
+        Format::Toml,
+        Schema::default(),
+        joined(),
+        first.record,
+    ));
+    assert_eq!(scalar.outcomes.get(&key("run")), Some(&Outcome::Replaced));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "run = \"build && check\"\n"
+    );
+
+    let back = applied(target(&file, Format::Toml, set(), listed(), scalar.record));
+    assert_eq!(
+        back.outcomes.get(&key("run[=\"build\"]")),
+        Some(&Outcome::Created)
+    );
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "run = [\"build\", \"check\"]\n"
+    );
+
+    applied(target(
+        &file,
+        Format::Toml,
+        set(),
+        Declaration::default(),
+        back.record,
+    ));
+    assert_eq!(String::from_utf8(bytes(&file)).unwrap(), "");
+}
+
+#[test]
+fn ac44_a_shape_change_conflicts_once_someone_else_edited_the_value() {
+    let file = scratch("ac44").join("a.toml");
+    let set = || schema([("run", Identity::Set)]);
+    let listed = || enforce([("run", list([text("build"), text("check")]))]);
+    let joined = || enforce([("run", text("build && check"))]);
+    let foreign = Outcome::Conflict(Conflict {
+        unit: key("run"),
+        cause: Cause::Value(ValueCause::ForeignEdit),
+    });
+
+    let first = applied(target(
+        &file,
+        Format::Toml,
+        set(),
+        listed(),
+        Record::default(),
+    ));
+    fs::write(&file, "run = [\"build\", \"check\", \"own\"]\n").unwrap();
+    let plan = planned(
+        vec![target(
+            &file,
+            Format::Toml,
+            Schema::default(),
+            joined(),
+            first.record,
+        )],
+        Force::Off,
+    );
+    assert_eq!(outcomes(&plan).get(&key("run")), Some(&foreign));
+
+    fs::write(&file, "run = \"build && check\"\n").unwrap();
+    let scalar = applied(target(
+        &file,
+        Format::Toml,
+        Schema::default(),
+        joined(),
+        Record::default(),
+    ));
+    assert!(
+        scalar.record.entries.is_empty(),
+        "an equal held value stays the project's"
+    );
+    let plan = planned(
+        vec![target(&file, Format::Toml, set(), listed(), scalar.record)],
+        Force::Off,
+    );
+    assert_eq!(
+        outcomes(&plan).get(&key("run[=\"build\"]")),
+        Some(&Outcome::Conflict(Conflict {
+            unit: key("run[=\"build\"]"),
+            cause: Cause::WrongContainerKind,
+        }))
     );
 }
