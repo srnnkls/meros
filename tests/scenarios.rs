@@ -1492,3 +1492,47 @@ fn ac41_a_forced_empty_map_over_a_table_without_header_writes_the_header() {
         "[package]\nname = \"a\"\n\n[profile]\n"
     );
 }
+
+#[test]
+fn ac42_new_set_elements_keep_their_declared_order_after_the_held_ones() {
+    let file = scratch("ac42").join("a.toml");
+    let run = || {
+        schema([
+            ("run", Identity::Set),
+            ("deps", Identity::Keyed("name".to_owned())),
+        ])
+    };
+    applied(target(
+        &file,
+        Format::Toml,
+        run(),
+        enforce([
+            ("run", list([text("zeta"), text("alpha"), text("mid")])),
+            (
+                "deps",
+                list([
+                    map([("name", text("serde"))]),
+                    map([("name", text("anyhow"))]),
+                ]),
+            ),
+        ]),
+        Record::default(),
+    ));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "run = [\"zeta\", \"alpha\", \"mid\"]\n\n[[deps]]\nname = \"serde\"\n\n[[deps]]\nname = \"anyhow\"\n"
+    );
+
+    fs::write(&file, "run = [\"own\", \"zeta\"]\n").unwrap();
+    applied(target(
+        &file,
+        Format::Toml,
+        schema([("run", Identity::Set)]),
+        enforce([("run", list([text("zeta"), text("beta"), text("alpha")]))]),
+        Record::default(),
+    ));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "run = [\"own\", \"zeta\", \"beta\", \"alpha\"]\n"
+    );
+}
