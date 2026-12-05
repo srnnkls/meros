@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Write};
 use std::ops::Range;
 
@@ -503,9 +503,9 @@ fn render(value: &Value) -> Option<String> {
 /// `text` plain when every YAML 1.1 or 1.2 reader takes it as that string, else double-quoted.
 fn string(text: &str) -> String {
     let plain = text.starts_with(|char: char| char.is_ascii_alphabetic())
-        && text
-            .chars()
-            .all(|char| char.is_ascii_alphanumeric() || matches!(char, '_' | '-' | '.' | '/'))
+        && text.chars().all(|char| {
+            char.is_ascii_alphanumeric() || matches!(char, '_' | '-' | '.' | '/' | '@')
+        })
         && matches!(resolve(text), Value::String(_))
         && !matches!(
             text.to_ascii_lowercase().as_str(),
@@ -633,11 +633,159 @@ fn inline(node: &Node) -> &str {
 
 fn apply(root: &mut Entry, edit: &Edit) -> Option<()> {
     match edit {
-        Edit::Replace { at, value } => locate(root, at)?.node = encode(value)?,
+        Edit::Replace { at, value } => replace(locate(root, at)?, encode(value)?),
         Edit::Create { at, value } => create(root, at, encode(value)?)?,
         Edit::Remove { at } => remove(root, at)?,
     }
     Some(())
+}
+
+/// Puts `node` in `entry`'s place keeping the comments inside the old node: a map member
+/// keeps its comments by key, a list element by an equal element or else by its position,
+/// and the comments of what is gone move to a neighbour.
+fn replace(entry: &mut Entry, node: Node) {
+    let old = std::mem::replace(&mut entry.node, Node::List(Vec::new()));
+    let below = &mut entry.comments.below;
+    entry.node = match (old, node) {
+        (Node::Map(old), Node::Map(new)) => Node::Map(members(old, new, below)),
+        (Node::List(old), Node::List(new)) => Node::List(elements(old, new, below)),
+        (old, new) => {
+            below.extend(inner(old));
+            new
+        }
+    };
+}
+
+fn members(
+    old: Vec<(Key, Entry)>,
+    new: Vec<(Key, Entry)>,
+    below: &mut Vec<String>,
+) -> Vec<(Key, Entry)> {
+    let mut new: Vec<Option<(Key, Entry)>> = new.into_iter().map(Some).collect();
+    let mut merged = Vec::new();
+    let mut gone = BTreeMap::new();
+    for (key, mut member) in old {
+        let fresh = new
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|(name, _)| name.text == key.text))
+            .and_then(Option::take);
+        match fresh {
+            Some((_, fresh)) => {
+                replace(&mut member, fresh.node);
+                merged.push((key, member));
+            }
+            None => gone
+                .entry(merged.len())
+                .or_insert_with(Vec::new)
+                .extend(comment_lines(member)),
+        }
+    }
+    merged.extend(new.into_iter().flatten());
+    rehome(
+        merged.iter_mut().map(|(_, member)| member).collect(),
+        gone,
+        below,
+    );
+    merged
+}
+
+fn elements(old: Vec<Entry>, new: Vec<Entry>, below: &mut Vec<String>) -> Vec<Entry> {
+    let mut old: Vec<Option<Entry>> = old.into_iter().map(Some).collect();
+    let mut matched: Vec<Option<Entry>> = new
+        .iter()
+        .map(|fresh| {
+            old.iter_mut()
+                .find(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|held| same(&held.node, &fresh.node))
+                })
+                .and_then(Option::take)
+        })
+        .collect();
+    for (index, slot) in matched.iter_mut().enumerate() {
+        if slot.is_none() {
+            *slot = old.get_mut(index).and_then(Option::take);
+        }
+    }
+    let mut merged: Vec<Entry> = new
+        .into_iter()
+        .zip(matched)
+        .map(|(fresh, held)| match held {
+            Some(mut held) => {
+                replace(&mut held, fresh.node);
+                held
+            }
+            None => fresh,
+        })
+        .collect();
+    let mut gone = BTreeMap::new();
+    for (index, held) in old.into_iter().enumerate() {
+        if let Some(held) = held {
+            gone.entry(index.min(merged.len()))
+                .or_insert_with(Vec::new)
+                .extend(comment_lines(held));
+        }
+    }
+    rehome(merged.iter_mut().collect(), gone, below);
+    merged
+}
+
+/// Moves the comment lines gone at each position above the entry now there, else below the
+/// last entry, else below the container.
+fn rehome(
+    mut entries: Vec<&mut Entry>,
+    gone: BTreeMap<usize, Vec<String>>,
+    below: &mut Vec<String>,
+) {
+    for (position, moved) in gone {
+        if let Some(next) = entries.get_mut(position) {
+            next.comments.above.splice(0..0, moved);
+        } else if let Some(last) = entries.last_mut() {
+            last.comments.below.extend(moved);
+        } else {
+            below.extend(moved);
+        }
+    }
+}
+
+/// Every comment line of `entry` in document order.
+fn comment_lines(entry: Entry) -> Vec<String> {
+    let Comments {
+        above,
+        trailing,
+        below,
+    } = entry.comments;
+    [above, trailing, inner(entry.node), below].concat()
+}
+
+fn inner(node: Node) -> Vec<String> {
+    match node {
+        Node::Map(members) => members
+            .into_iter()
+            .flat_map(|(_, member)| comment_lines(member))
+            .collect(),
+        Node::List(elements) => elements.into_iter().flat_map(comment_lines).collect(),
+        Node::Scalar { .. } => Vec::new(),
+    }
+}
+
+/// Whether two nodes hold the same value.
+fn same(a: &Node, b: &Node) -> bool {
+    match (a, b) {
+        (Node::Map(a), Node::Map(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, member)| {
+                    b.iter().any(|(other, held)| {
+                        other.text == key.text && same(&member.node, &held.node)
+                    })
+                })
+        }
+        (Node::List(a), Node::List(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(&a.node, &b.node))
+        }
+        (Node::Scalar { value: a, .. }, Node::Scalar { value: b, .. }) => a == b,
+        _ => false,
+    }
 }
 
 /// Appends `value` at the end of its parent, creating missing parents around it.
@@ -1146,6 +1294,58 @@ hollow:
         }
         let document = format::parse(Format::Yaml, b"l:\n  - \"q\" # y\n").unwrap();
         assert!(document.commented.contains(&at(&["l"])));
+    }
+
+    #[test]
+    fn edit_replacing_a_compound_value_keeps_the_comments_inside_it() {
+        let steps = Value::List(vec![
+            map([("uses", text("actions/checkout@bbb"))]),
+            map([("run", text("new"))]),
+            map([("run", text("extra"))]),
+        ]);
+        assert_eq!(
+            edited(
+                "jobs:\n  gate:\n    steps:\n      # check out\n      - uses: actions/checkout@aaa # v4.3.0\n      - run: old # old step\n",
+                &[Edit::Replace {
+                    at: at(&["jobs", "gate", "steps"]),
+                    value: steps,
+                }],
+            ),
+            "jobs:\n  gate:\n    steps:\n      # check out\n      - uses: actions/checkout@bbb # v4.3.0\n      - run: new # old step\n      - run: extra\n",
+        );
+
+        assert_eq!(
+            edited(
+                "server:\n  # the port\n  port: 80\n  # legacy\n  old: true\n",
+                &[Edit::Replace {
+                    at: at(&["server"]),
+                    value: map([("port", Value::Integer(81)), ("host", text("x"))]),
+                }],
+            ),
+            "server:\n  # the port\n  port: 81\n  # legacy\n  host: x\n",
+        );
+
+        assert_eq!(
+            edited(
+                "l:\n  - a # pin a\n  - b # pin b\n",
+                &[Edit::Replace {
+                    at: at(&["l"]),
+                    value: Value::List(vec![text("b"), text("a")]),
+                }],
+            ),
+            "l:\n  - b # pin b\n  - a # pin a\n",
+        );
+
+        assert_eq!(
+            edited(
+                "l:\n  - a # pin a\nz: 1\n",
+                &[Edit::Replace {
+                    at: at(&["l"]),
+                    value: text("flat"),
+                }],
+            ),
+            "l: flat\n# pin a\nz: 1\n",
+        );
     }
 
     #[test]

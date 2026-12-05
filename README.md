@@ -68,7 +68,7 @@ Planning gives every unit one outcome:
 | `Conflict(cause)` | the unit cannot be written                                                                                            |
 | `Forced(cause)`   | a value conflict written under force                                                                                  |
 
-Conflict causes split in two. Value conflicts are a foreign edit (the unit holds a value that is not mine and differs from the declared one), a foreign deletion (another writer deleted a recorded value), and an inner comment (an owned compound value to replace or remove holds a comment). Structural conflicts are a duplicated identity, a parent holding a non-table value where a table is needed, a container of the wrong kind, and an unhashable current value.
+Conflict causes split in two. Value conflicts are a foreign edit (the unit holds a value that is not mine and differs from the declared one), a foreign deletion (another writer deleted a recorded value), and an inner comment (an owned compound value to replace or remove holds a comment; in YAML, only to remove). Structural conflicts are a duplicated identity, a parent holding a non-table value where a table is needed, a container of the wrong kind, and an unhashable current value.
 
 `Force::On` is a planning input that turns value conflicts into writes reported as `Forced(cause)`. Structural conflicts stay conflicts under force.
 
@@ -92,7 +92,7 @@ A later plan over the adopted record treats an `Owned` unit as mine while the fi
 
 TOML and JSONC are edited in place: comments and formatting outside the changed units stay. A created unit is appended at the end of its parent in the style of its siblings, with missing parents created the same way; a removed unit's leading comment stays with the next key or in place. A parent the tool created goes once removals empty it, unless a comment sits inside it or on its own line or the same plan writes into it; any other parent emptied by removal stays.
 
-YAML follows the 1.2 core schema, so timestamps are strings. A YAML target with anchors, aliases, tags, duplicate keys or several documents fails `read`. Other YAML targets are rebuilt with only owned units changed in value; indentation and quoting of unowned content may change, and flow collections are written in block style. Comments are kept: a comment on its own line stays above the key or element after it, and a comment ending a line stays at the end of that key's or element's line. A removed unit's comments move above the next key or element, else below the previous one, else below its parent.
+YAML follows the 1.2 core schema, so timestamps are strings. A YAML target with anchors, aliases, tags, duplicate keys or several documents fails `read`. Other YAML targets are rebuilt with only owned units changed in value; indentation and quoting of unowned content may change, and flow collections are written in block style. Comments are kept: a comment on its own line stays above the key or element after it, and a comment ending a line stays at the end of that key's or element's line. A removed unit's comments move above the next key or element, else below the previous one, else below its parent. A replaced compound value keeps the comments inside it: a key keeps its comments, a list element keeps those of an equal element it replaces, else of the element at its position, and the comments of what the new value drops move like a removed unit's.
 
 A declaration fails `read` when its format cannot hold a value: null in TOML, a datetime in JSON or YAML.
 

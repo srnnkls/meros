@@ -18,6 +18,13 @@ pub enum Format {
     Yaml,
 }
 
+impl Format {
+    /// Whether replacing a compound value keeps the comments inside it.
+    pub(crate) fn keeps_inner_comments(self) -> bool {
+        matches!(self, Self::Yaml)
+    }
+}
+
 /// A parsed target document, the compound values holding a comment inside them, the values
 /// whose own line holds a comment, and the map keys appearing more than once, which `value`
 /// holds only once.
