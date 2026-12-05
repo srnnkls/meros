@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::comment::{Comment, Slot, Within};
 use crate::error::PlanError;
-use crate::format::{self, Document, Edit, Format, Step};
+use crate::format::{self, Document, Edit, Format, Notes, Step};
 use crate::path::{Literal, Path, Segment};
 use crate::record::{Entry, Record, Scheme};
 use crate::schema::{Identity, Schema};
@@ -175,6 +176,7 @@ fn plan_target(read: &TargetSnapshot, force: Force) -> Result<TargetPlan, PlanEr
         commented: BTreeSet::new(),
         annotated: BTreeSet::new(),
         duplicated: BTreeSet::new(),
+        notes: BTreeMap::new(),
     };
     let (bytes, document) = match &read.file {
         FileState::Present {
@@ -204,6 +206,7 @@ fn plan_target(read: &TargetSnapshot, force: Force) -> Result<TargetPlan, PlanEr
 
     let edits = planner.edits();
     let (write, verification) = if edits.is_empty() {
+        planner.own_comments(document);
         (None, Verification::Verified)
     } else {
         let written =
@@ -211,10 +214,14 @@ fn plan_target(read: &TargetSnapshot, force: Force) -> Result<TargetPlan, PlanEr
                 file: target.file.clone(),
                 source,
             })?;
+        let parsed = format::parse(target.format, &written).ok();
+        if let Some(parsed) = &parsed {
+            planner.own_comments(parsed);
+        }
         let verified = !planner.unresolved
-            && expected(&document.value, &edits).is_some_and(|expected| {
-                format::parse(target.format, &written)
-                    .is_ok_and(|parsed| same(&expected, &parsed.value, target.format))
+            && parsed.is_some_and(|parsed| {
+                expected(&document.value, &edits)
+                    .is_some_and(|expected| same(&expected, &parsed.value, target.format))
             });
         let verification = if verified {
             Verification::Verified
@@ -234,6 +241,7 @@ fn plan_target(read: &TargetSnapshot, force: Force) -> Result<TargetPlan, PlanEr
             scheme: Scheme::Meros1,
             containers,
             entries: planner.entries,
+            comments: planner.comments,
         },
     })
 }
@@ -413,10 +421,12 @@ impl Decide<'_> {
             Some(Declared {
                 value,
                 policy: Policy::CreateOnly,
+                ..
             }) => self.create_only(value),
             Some(Declared {
                 value,
                 policy: Policy::Enforce,
+                ..
             }) => self.enforce(value),
         }
     }
@@ -477,7 +487,8 @@ impl Decide<'_> {
                 }
                 Some(_) => {
                     let replace = Write::Replace(value.clone());
-                    let commented = self.commented && !self.format.keeps_inner_comments();
+                    let commented =
+                        self.commented && !self.format.keeps_inner_comments(current, value);
                     match (self.mine(), commented) {
                         (true, false) => decision(Outcome::Replaced, owned, Some(replace)),
                         (true, true) => {
@@ -548,6 +559,15 @@ struct Planner<'a> {
     recorded: &'a BTreeMap<UnitKey, Entry>,
     outcomes: BTreeMap<UnitKey, Outcome>,
     entries: BTreeMap<UnitKey, Entry>,
+    /// The comments the tool owned before this plan, by unit.
+    recorded_comments: &'a BTreeMap<UnitKey, Vec<Comment>>,
+    /// The comments the tool owns after this plan, by unit: those someone took out while
+    /// they stay declared, and those the written document holds as declared.
+    comments: BTreeMap<UnitKey, Vec<Comment>>,
+    /// The declared comments, by the unit's hops, that the plan owns where the written
+    /// document holds them.
+    candidates: Vec<(Vec<Hop>, UnitKey, Comment)>,
+    comment_edits: Vec<Edit>,
     replaces: Vec<(Vec<Step>, Value)>,
     creates: Vec<NewElement>,
     removals: Vec<(Vec<Hop>, Vec<Step>)>,
@@ -565,6 +585,10 @@ impl<'a> Planner<'a> {
             recorded: &recorded.entries,
             outcomes: BTreeMap::new(),
             entries: BTreeMap::new(),
+            recorded_comments: &recorded.comments,
+            comments: BTreeMap::new(),
+            candidates: Vec::new(),
+            comment_edits: Vec::new(),
             replaces: Vec::new(),
             creates: Vec::new(),
             removals: Vec::new(),
@@ -575,10 +599,15 @@ impl<'a> Planner<'a> {
 
     fn unit(&mut self, unit: &Unit, hops: Option<&[Hop]>, entry: Option<Entry>) {
         let located = hops.map(|hops| locate(&self.document.value, hops, self.format));
-        let commented = matches!(
-            &located,
-            Some(Located::Present(steps, _)) if self.document.commented.contains(steps)
-        );
+        let read = match &located {
+            Some(Located::Present(steps, _)) => Some(steps.clone()),
+            _ => None,
+        };
+        let recorded = self.recorded_comments;
+        let owned = recorded.get(&unit.key).map_or(&[][..], Vec::as_slice);
+        let commented = read.as_ref().is_some_and(|steps| {
+            self.document.commented.contains(steps) && self.foreign_comment(steps, owned)
+        });
         let reshaped = entry.is_none()
             && match (&located, hops) {
                 (Some(Located::Present(at, value)), Some(hops)) => {
@@ -603,26 +632,55 @@ impl<'a> Planner<'a> {
             format: self.format,
         }
         .decide();
+        let conflicted = matches!(decision.outcome, Some(Outcome::Conflict(_)));
+        let released = matches!(decision.outcome, Some(Outcome::Released));
         if let Some(outcome) = decision.outcome {
             self.outcomes.insert(unit.key.clone(), outcome);
         }
         if let Some(entry) = decision.entry {
             self.entries.insert(unit.key.clone(), entry);
         }
-        let Some(write) = decision.write else {
-            return;
+        let rewritten = matches!(decision.write, Some(Write::Replace(_) | Write::Remove));
+        let placed = match decision.write {
+            None => read.clone(),
+            Some(write) => self.write(write, located, hops, reshaped),
         };
+        if conflicted && !owned.is_empty() {
+            self.comments.insert(unit.key.clone(), owned.to_vec());
+        } else if !conflicted && !released {
+            self.comment(
+                unit,
+                hops,
+                owned,
+                read.as_deref(),
+                placed.as_deref(),
+                rewritten,
+            );
+        }
+    }
+
+    /// Plans a unit's value write; the unit's position once replaces and creates are done.
+    fn write(
+        &mut self,
+        write: Write,
+        located: Option<Located<'_>>,
+        hops: Option<&[Hop]>,
+        reshaped: bool,
+    ) -> Option<Vec<Step>> {
         match (write, located, hops) {
             (Write::Replace(value), Some(Located::Present(at, _)), _) => {
-                self.replaces.push((at, value));
+                self.replaces.push((at.clone(), value));
+                Some(at)
             }
             (Write::Remove, Some(Located::Present(at, _)), Some(hops)) => {
                 self.removals.push((hops.to_vec(), at));
+                None
             }
             (Write::Create(value), Some(Located::Missing { steps, found, .. }), Some(hops))
                 if reshaped =>
             {
                 self.reshape(steps, hops, found, value);
+                None
             }
             (
                 Write::Create(value),
@@ -639,10 +697,121 @@ impl<'a> Planner<'a> {
                         .filter(|&depth| matches!(hops[depth], Hop::Key(_)))
                         .filter_map(|depth| address(&hops[..=depth])),
                 );
-                self.create(steps, &hops[found..], length, value);
+                self.create(steps, &hops[found..], length, value)
             }
-            _ => self.unresolved = true,
+            _ => {
+                self.unresolved = true;
+                None
+            }
         }
+    }
+
+    /// Plans the comments of a unit, read at `read` and placed at `placed` once the value is
+    /// written: owned comments still held are taken out when the value is rewritten or they
+    /// are no longer declared; an owned comment someone took out or changed stays out and
+    /// recorded while declared; declared comments go in at `placed` unless held already.
+    fn comment(
+        &mut self,
+        unit: &Unit,
+        hops: Option<&[Hop]>,
+        owned: &[Comment],
+        read: Option<&[Step]>,
+        placed: Option<&[Step]>,
+        rewritten: bool,
+    ) {
+        let declared = unit
+            .declared
+            .as_ref()
+            .map(|declared| declared.comments.as_slice())
+            .unwrap_or_default();
+        let document = self.document;
+        let held = |comment: &Comment| {
+            read.is_some_and(|at| holds(&document.notes, &steps(at, &comment.within), comment))
+        };
+        let mut withheld = Vec::new();
+        for comment in owned {
+            if !held(comment) {
+                if declared.contains(comment) {
+                    withheld.push(comment.clone());
+                }
+            } else if rewritten || !declared.contains(comment) {
+                self.comment_edits.push(Edit::Uncomment {
+                    at: steps(read.unwrap_or_default(), &comment.within),
+                    slot: comment.slot,
+                    text: comment.text.clone(),
+                });
+            }
+        }
+        for comment in declared
+            .iter()
+            .filter(|comment| !withheld.contains(comment))
+        {
+            let kept = held(comment) && !rewritten;
+            if let (false, Some(at)) = (kept, placed) {
+                self.comment_edits.push(Edit::Comment {
+                    at: steps(at, &comment.within),
+                    slot: comment.slot,
+                    text: comment.text.clone(),
+                });
+            }
+            if let Some(hops) = hops {
+                self.candidates
+                    .push((hops.to_vec(), unit.key.clone(), comment.clone()));
+            }
+        }
+        if !withheld.is_empty() {
+            self.comments.insert(unit.key.clone(), withheld);
+        }
+    }
+
+    /// Whether a comment stays inside the container at `at` or ending its first line once the
+    /// comments `taken` are out.
+    fn keeps_comment(&self, at: &[Step], taken: &BTreeSet<(&[Step], Slot, &str)>) -> bool {
+        let commented =
+            self.document.commented.contains(at) || self.document.annotated.contains(at);
+        commented
+            && self.comment_kept(at, true, |position, slot, text| {
+                taken.contains(&(position, slot, text))
+            })
+    }
+
+    /// Whether a comment the tool does not own, by `owned`, sits inside the value at `at`.
+    fn foreign_comment(&self, at: &[Step], owned: &[Comment]) -> bool {
+        self.comment_kept(at, false, |position, slot, text| {
+            owned.iter().any(|comment| {
+                comment.slot == slot
+                    && comment.text == text
+                    && steps(at, &comment.within) == position
+            })
+        })
+    }
+
+    /// Whether the document holds a comment that `gone` does not take out inside the value at
+    /// `at`, or, with `line`, ending its first line.
+    fn comment_kept(
+        &self,
+        at: &[Step],
+        line: bool,
+        gone: impl Fn(&[Step], Slot, &str) -> bool,
+    ) -> bool {
+        self.document
+            .notes
+            .range(at.to_vec()..)
+            .take_while(|(position, _)| position.starts_with(at))
+            .any(|(position, notes)| {
+                let inside = position.len() > at.len();
+                notes.loose > 0
+                    || (inside
+                        && notes
+                            .above
+                            .iter()
+                            .any(|text| !gone(position, Slot::Above, text)))
+                    || ((inside || line)
+                        && notes
+                            .trailing
+                            .as_ref()
+                            .is_some_and(|text| !gone(position, Slot::Trailing, text)))
+            })
     }
 
     /// Whether `value`, at `at`, is a container the tool created that holds nothing but
@@ -768,18 +937,24 @@ impl<'a> Planner<'a> {
 
     /// Creates `value` at `rest`, the hops missing below `steps`: missing keys become
     /// parents, and a missing list element is appended once with every unit inside it.
-    fn create(&mut self, steps: Vec<Step>, rest: &[Hop], length: usize, value: Value) {
+    fn create(
+        &mut self,
+        steps: Vec<Step>,
+        rest: &[Hop],
+        length: usize,
+        value: Value,
+    ) -> Option<Vec<Step>> {
         let Some(split) = rest.iter().position(Hop::in_list) else {
-            let at = steps
+            let at: Vec<Step> = steps
                 .into_iter()
                 .chain(rest.iter().filter_map(key_step))
                 .collect();
             self.creates.push(NewElement {
-                at,
+                at: at.clone(),
                 element: None,
                 value,
             });
-            return;
+            return Some(at);
         };
         let index = if split == 0 { length } else { 0 };
         let at: Vec<Step> = steps
@@ -788,30 +963,65 @@ impl<'a> Planner<'a> {
             .chain([Step::Index(index)])
             .collect();
         let element = &rest[split];
-        let Hop::Select { field, literal } = element else {
+        let created = if let Hop::Select { field, literal } = element {
+            let created = self
+                .creates
+                .iter()
+                .position(|create| create.at == at && create.element.as_ref() == Some(element))
+                .unwrap_or_else(|| {
+                    self.creates.push(NewElement {
+                        at: at.clone(),
+                        element: Some(element.clone()),
+                        value: Value::Map(BTreeMap::from([(
+                            field.clone(),
+                            literal_value(literal),
+                        )])),
+                    });
+                    self.creates.len() - 1
+                });
+            insert(&mut self.creates[created].value, &rest[split + 1..], value);
+            created
+        } else {
             self.creates.push(NewElement {
-                at,
+                at: at.clone(),
                 element: None,
                 value,
             });
-            return;
+            self.creates.len() - 1
         };
-        let index = self
-            .creates
+        let before = self.creates[..created]
             .iter()
-            .position(|create| create.at == at && create.element.as_ref() == Some(element))
-            .unwrap_or_else(|| {
-                self.creates.push(NewElement {
-                    at,
-                    element: Some(element.clone()),
-                    value: Value::Map(BTreeMap::from([(field.clone(), literal_value(literal))])),
-                });
-                self.creates.len() - 1
-            });
-        insert(&mut self.creates[index].value, &rest[split + 1..], value);
+            .filter(|create| create.at == at)
+            .count();
+        let inner = &rest[split + 1..];
+        (!inner.iter().any(Hop::in_list)).then(|| {
+            at[..at.len() - 1]
+                .iter()
+                .cloned()
+                .chain([Step::Index(index + before)])
+                .chain(inner.iter().filter_map(key_step))
+                .collect()
+        })
     }
 
-    /// Every planned edit: replaces, creates, then removals, where a refined keyed element
+    /// Records as owned each declared comment that `written` holds where it was declared.
+    fn own_comments(&mut self, written: &Document) {
+        for (hops, key, comment) in std::mem::take(&mut self.candidates) {
+            if let Located::Present(at, _) = locate(&written.value, &hops, self.format)
+                && holds(&written.notes, &steps(&at, &comment.within), &comment)
+            {
+                let owned = self.comments.entry(key).or_default();
+                if !owned.contains(&comment) {
+                    owned.push(comment);
+                }
+            }
+        }
+        for owned in self.comments.values_mut() {
+            owned.sort();
+        }
+    }
+
+    /// Every planned edit: replaces, creates, comments, then removals, where a refined keyed element
     /// whose units are all removed is removed whole, and so is a container the tool created
     /// that the removals leave empty, unless a comment is inside it or on its own line.
     fn edits(&self) -> Vec<Edit> {
@@ -826,6 +1036,7 @@ impl<'a> Planner<'a> {
                 at: create.at.clone(),
                 value: create.value.clone(),
             }))
+            .chain(self.comment_edits.iter().cloned())
             .collect();
         let touched = |element: &[Step]| {
             self.replaces
@@ -856,12 +1067,19 @@ impl<'a> Planner<'a> {
         parents.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         parents.dedup();
         let mut removed: Vec<Vec<Step>> = self.removals.iter().map(|(_, at)| at.clone()).collect();
+        let taken: BTreeSet<(&[Step], Slot, &str)> = self
+            .comment_edits
+            .iter()
+            .filter_map(|edit| match edit {
+                Edit::Uncomment { at, slot, text } => Some((at.as_slice(), *slot, text.as_str())),
+                _ => None,
+            })
+            .collect();
         for (parent, identity) in parents {
             let emptied = |value: &Value| match identity {
                 Some(field) => bare(value, field, &parent, &removed),
                 None => {
-                    !self.document.commented.contains(&parent)
-                        && !self.document.annotated.contains(&parent)
+                    !self.keeps_comment(&parent, &taken)
                         && !remains(value, &within_prefix(&removed, &parent))
                 }
             };
@@ -873,6 +1091,22 @@ impl<'a> Planner<'a> {
         changes.extend(removed.into_iter().map(|at| Edit::Remove { at }));
         changes
     }
+}
+
+/// The position `within` leads to from `at`.
+fn steps(at: &[Step], within: &[Within]) -> Vec<Step> {
+    at.iter()
+        .cloned()
+        .chain(within.iter().map(Within::step))
+        .collect()
+}
+
+/// Whether `notes` hold `comment` beside the value at `at`.
+fn holds(notes: &BTreeMap<Vec<Step>, Notes>, at: &[Step], comment: &Comment) -> bool {
+    notes.get(at).is_some_and(|notes| match comment.slot {
+        Slot::Above => notes.above.contains(&comment.text),
+        Slot::Trailing => notes.trailing.as_ref() == Some(&comment.text),
+    })
 }
 
 /// The address of the container `hops` lead to; `None` inside a set element.
@@ -1030,6 +1264,7 @@ fn expected(read: &Value, edits: &[Edit]) -> Option<Value> {
                     _ => return None,
                 }
             }
+            Edit::Uncomment { .. } | Edit::Comment { .. } => {}
         }
     }
     Some(document)

@@ -8,9 +8,9 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 
 use meros::{
-    AppliedTarget, ApplyError, Cause, Conflict, Datetime, Declaration, Entry, Force, Format,
-    FormatError, Identity, Outcome, Path, Plan, Policy, ReadError, Record, Schema, Target, UnitKey,
-    Value, ValueCause, YamlFeature,
+    AppliedTarget, ApplyError, Cause, Comment, Conflict, Datetime, Declaration, Declared, Entry,
+    Force, Format, FormatError, Identity, Outcome, Path, Plan, Policy, ReadError, Record, Schema,
+    Slot, Target, UnitKey, Value, ValueCause, Within, YamlFeature,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -1674,5 +1674,231 @@ fn ac45_a_yaml_value_the_tool_owns_keeps_the_comments_inside_it_when_replaced() 
     assert_eq!(
         String::from_utf8(bytes(&file)).unwrap(),
         "jobs:\n  gate:\n    steps:\n      - uses: actions/checkout@bbb # v4.2.0\n      - run: \"mise run check\"\n"
+    );
+}
+
+fn noted(at: &str, value: Value, comments: &[(&[Within], Slot, &str)]) -> Declaration {
+    [(
+        path(at),
+        Declared {
+            value,
+            policy: Policy::Enforce,
+            comments: comments
+                .iter()
+                .map(|(within, slot, text)| Comment {
+                    within: within.to_vec(),
+                    slot: *slot,
+                    text: (*text).to_owned(),
+                })
+                .collect(),
+        },
+    )]
+    .into_iter()
+    .collect()
+}
+
+#[test]
+fn ac46_the_tool_owns_the_comments_it_writes_beside_its_values() {
+    let file = scratch("ac46").join("ci.yml");
+    let uses = [Within::Index(0), Within::Key("uses".to_owned())];
+    let steps = |sha: &str, version: &str| {
+        yaml(
+            &file,
+            noted(
+                "jobs.gate.steps",
+                list([map([("uses", text(&format!("actions/checkout@{sha}")))])]),
+                &[
+                    (&uses, Slot::Trailing, version),
+                    (&[Within::Index(0)], Slot::Above, "check out"),
+                ],
+            ),
+            Record::default(),
+        )
+    };
+    let with = |mut target: Target, record: &Record| {
+        target.record = record.clone();
+        target
+    };
+    let read = || String::from_utf8(bytes(&file)).unwrap();
+
+    let first = applied(steps("aaa", "v1"));
+    assert_eq!(
+        read(),
+        "jobs:\n  gate:\n    steps:\n      # check out\n      - uses: actions/checkout@aaa # v1\n"
+    );
+    assert_eq!(first.record.comments[&key("jobs.gate.steps")].len(), 2);
+    let stored = serde_json::to_value(&first.record).unwrap();
+    assert_eq!(
+        stored["comments"]["jobs.gate.steps"][0],
+        json!({ "within": [0], "slot": "above", "text": "check out" })
+    );
+    assert_eq!(
+        serde_json::from_value::<Record>(stored).unwrap(),
+        first.record
+    );
+
+    let again = planned(vec![with(steps("aaa", "v1"), &first.record)], Force::Off);
+    assert_eq!(again.documents().count(), 0, "held comments write nothing");
+
+    let bumped = applied(with(steps("bbb", "v2"), &first.record));
+    assert_eq!(
+        read(),
+        "jobs:\n  gate:\n    steps:\n      # check out\n      - uses: actions/checkout@bbb # v2\n"
+    );
+
+    let relabeled = applied(with(steps("bbb", "v2.0.1"), &bumped.record));
+    assert_eq!(
+        read(),
+        "jobs:\n  gate:\n    steps:\n      # check out\n      - uses: actions/checkout@bbb # v2.0.1\n",
+        "a comment-only change writes"
+    );
+
+    applied(target(
+        &file,
+        Format::Yaml,
+        Schema::default(),
+        Declaration::default(),
+        relabeled.record,
+    ));
+    assert_eq!(
+        read(),
+        "{}\n",
+        "a retraction leaves none of the tool's comments"
+    );
+}
+
+#[test]
+fn ac47_a_comment_someone_took_out_or_wrote_stays_theirs() {
+    let file = scratch("ac47").join("ci.yml");
+    let declared = |record: Record| {
+        yaml(
+            &file,
+            noted(
+                "steps",
+                list([text("build"), text("test")]),
+                &[(&[Within::Index(1)], Slot::Trailing, "slow")],
+            ),
+            record,
+        )
+    };
+    let read = || String::from_utf8(bytes(&file)).unwrap();
+    let first = applied(declared(Record::default()));
+    assert_eq!(read(), "steps:\n  - build\n  - test # slow\n");
+
+    fs::write(&file, "steps:\n  - build\n  - test\n").unwrap();
+    let second = applied(declared(first.record));
+    assert_eq!(
+        read(),
+        "steps:\n  - build\n  - test\n",
+        "taken out stays out"
+    );
+    let third = applied(declared(second.record));
+    assert_eq!(read(), "steps:\n  - build\n  - test\n");
+
+    fs::write(&file, "steps:\n  - build # mine\n  - test # theirs\n").unwrap();
+    let fourth = applied(declared(Record::default()));
+    assert_eq!(read(), "steps:\n  - build # mine\n  - test # theirs\n");
+    assert!(fourth.record.comments.is_empty(), "{:?}", fourth.record);
+    drop(third);
+
+    fs::write(&file, "steps:\n  - build\n  - test # slow\n").unwrap();
+    let plan = planned(vec![declared(Record::default())], Force::Off);
+    assert_eq!(
+        plan.documents().count(),
+        0,
+        "a held comment is taken over unwritten"
+    );
+    let adopted = meros::apply(plan).unwrap().targets.remove(0);
+    assert_eq!(adopted.record.comments.len(), 1);
+}
+
+#[test]
+fn ac48_jsonc_values_get_line_comments_where_their_line_takes_one() {
+    let file = scratch("ac48").join("settings.json");
+    fs::write(&file, "{\n  \"keep\": true\n}\n").unwrap();
+    let first = applied(target(
+        &file,
+        Format::Json,
+        Schema::default(),
+        noted(
+            "editor",
+            map([("tab", Value::Integer(2))]),
+            &[
+                (&[Within::Key("tab".to_owned())], Slot::Trailing, "two"),
+                (&[Within::Key("tab".to_owned())], Slot::Above, "indent"),
+            ],
+        ),
+        Record::default(),
+    ));
+    let written = String::from_utf8(bytes(&file)).unwrap();
+    assert!(written.contains("// indent\n"), "{written}");
+    assert!(written.contains("\"tab\": 2 // two"), "{written}");
+    assert_eq!(
+        first.record.comments.get(&key("editor")).map(Vec::len),
+        Some(2),
+        "{written}\n{:?}",
+        first.record
+    );
+}
+
+#[test]
+fn ac49_toml_values_get_their_comments_and_keep_the_project_s() {
+    let file = scratch("ac49").join("Cargo.toml");
+    fs::write(&file, "[package]\nname = \"a\"\n").unwrap();
+    let lints = |level: &str, why: &str, record: Record| {
+        toml(
+            &file,
+            noted(
+                "lints.rust",
+                map([("unsafe_code", text(level))]),
+                &[
+                    (
+                        &[Within::Key("unsafe_code".to_owned())],
+                        Slot::Trailing,
+                        why,
+                    ),
+                    (
+                        &[Within::Key("unsafe_code".to_owned())],
+                        Slot::Above,
+                        "safety",
+                    ),
+                ],
+            ),
+            record,
+        )
+    };
+    let read = || String::from_utf8(bytes(&file)).unwrap();
+
+    let first = applied(lints("forbid", "see SECURITY.md", Record::default()));
+    assert_eq!(
+        read(),
+        "[package]\nname = \"a\"\n\n[lints.rust]\n# safety\nunsafe_code = \"forbid\" # see SECURITY.md\n"
+    );
+
+    fs::write(&file, read().replace("# safety\n", "# safety\n# ours\n")).unwrap();
+    let second = applied(lints("deny", "audited", first.record));
+    assert_eq!(
+        read(),
+        "[package]\nname = \"a\"\n\n[lints.rust]\n# ours\n# safety\nunsafe_code = \"deny\" # audited\n"
+    );
+
+    let retract = || toml(&file, Declaration::default(), second.record.clone());
+    assert_eq!(
+        planned(vec![retract()], Force::Off)
+            .conflicts()
+            .cloned()
+            .collect::<Vec<_>>(),
+        [Conflict {
+            unit: key("lints.rust"),
+            cause: Cause::Value(ValueCause::InnerComment),
+        }],
+        "the project's comment holds the table"
+    );
+    fs::write(&file, read().replace("# ours\n", "")).unwrap();
+    applied(retract());
+    assert_eq!(
+        read(),
+        "[package]\nname = \"a\"\n",
+        "the tool's comments go with it"
     );
 }

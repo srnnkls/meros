@@ -2,6 +2,7 @@
 
 mod adopt;
 mod apply;
+mod comment;
 mod error;
 mod format;
 mod fs;
@@ -18,6 +19,7 @@ use std::path::PathBuf;
 
 pub use adopt::adopt;
 pub use apply::{Applied, AppliedTarget, apply};
+pub use comment::{Comment, Slot, Within};
 pub use error::{
     AdoptError, ApplyError, DeclarationError, FormatError, PathError, PlanError, ReadError,
     SchemaError, YamlFeature,

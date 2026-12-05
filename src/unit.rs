@@ -5,6 +5,7 @@ use indexmap::map::Entry;
 
 use serde::{Deserialize, Serialize};
 
+use crate::comment::{Comment, Within, below};
 use crate::error::DeclarationError;
 use crate::format::{Document, Format, Step, encodable};
 use crate::path::{Literal, Path, Segment};
@@ -27,6 +28,18 @@ pub struct Declared {
     pub value: Value,
     /// How the value is enforced.
     pub policy: Policy,
+    /// The comments the tool writes beside the value and inside it.
+    pub comments: Vec<Comment>,
+}
+
+/// The declared part, `value`, that `step` leads to inside a value declared with `policy`
+/// and `comments`.
+fn part(policy: &Policy, comments: &[Comment], step: &Within, value: Value) -> Declared {
+    Declared {
+        value,
+        policy: policy.clone(),
+        comments: below(comments, step),
+    }
 }
 
 /// Desired content for one file, expanded into units through its schema.
@@ -65,6 +78,7 @@ impl Declaration {
             commented: BTreeSet::new(),
             annotated: BTreeSet::new(),
             duplicated: BTreeSet::new(),
+            notes: BTreeMap::new(),
         };
         let mut walk = Walk::new(schema, &empty, format);
         walk.root(self);
@@ -77,8 +91,25 @@ impl FromIterator<(Path, Value, Policy)> for Declaration {
         Self {
             entries: entries
                 .into_iter()
-                .map(|(path, value, policy)| (path, Declared { value, policy }))
+                .map(|(path, value, policy)| {
+                    (
+                        path,
+                        Declared {
+                            value,
+                            policy,
+                            comments: Vec::new(),
+                        },
+                    )
+                })
                 .collect(),
+        }
+    }
+}
+
+impl FromIterator<(Path, Declared)> for Declaration {
+    fn from_iter<I: IntoIterator<Item = (Path, Declared)>>(entries: I) -> Self {
+        Self {
+            entries: entries.into_iter().collect(),
         }
     }
 }
@@ -357,12 +388,14 @@ impl<'a> Walk<'a> {
                 return;
             };
             for (name, value) in members {
+                let declared = part(
+                    &declared.policy,
+                    &declared.comments,
+                    &Within::Key(name.clone()),
+                    value,
+                );
                 let mut member = path.clone();
                 member.push(name);
-                let declared = Declared {
-                    value,
-                    policy: declared.policy.clone(),
-                };
                 self.place(containers, address, member, declared, atomic, placed);
             }
         } else {
@@ -421,12 +454,19 @@ impl<'a> Walk<'a> {
         fields: Fields,
     ) -> Vec<Declared> {
         let mut elements = Vec::new();
-        for (rest, Declared { value, policy }) in fields {
+        for (
+            rest,
+            Declared {
+                value,
+                policy,
+                comments,
+            },
+        ) in fields
+        {
             match value {
                 Value::List(list) if rest.is_empty() => {
-                    elements.extend(list.into_iter().map(|value| Declared {
-                        value,
-                        policy: policy.clone(),
+                    elements.extend(list.into_iter().enumerate().map(|(index, value)| {
+                        part(&policy, &comments, &Within::Index(index), value)
                     }));
                 }
                 _ => self.reject(DeclarationError::KindMismatch {
@@ -631,10 +671,12 @@ impl<'a> Walk<'a> {
                     .push((rest.to_vec(), declared));
             } else if let Value::Map(map) = declared.value {
                 for (name, value) in map {
-                    let declared = Declared {
+                    let declared = part(
+                        &declared.policy,
+                        &declared.comments,
+                        &Within::Key(name.clone()),
                         value,
-                        policy: declared.policy.clone(),
-                    };
+                    );
                     members
                         .entry(name)
                         .or_default()
@@ -739,10 +781,12 @@ impl<'a> Walk<'a> {
             .into_iter()
             .filter(|(name, _)| Some(name.as_str()) != identity_field)
             .map(|(name, value)| {
-                let declared = Declared {
+                let declared = part(
+                    &declared.policy,
+                    &declared.comments,
+                    &Within::Key(name.clone()),
                     value,
-                    policy: declared.policy.clone(),
-                };
+                );
                 (vec![name], declared)
             })
             .collect()
@@ -822,6 +866,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::{Current, Declaration, Declared, Policy, derive};
+    use crate::comment::{Comment, Slot, Within};
     use crate::error::DeclarationError;
     use crate::format::{Document, Format, Step};
     use crate::path::Path;
@@ -874,6 +919,7 @@ mod tests {
             commented: BTreeSet::new(),
             annotated: BTreeSet::new(),
             duplicated: BTreeSet::new(),
+            notes: BTreeMap::new(),
         }
     }
 
@@ -888,6 +934,7 @@ mod tests {
         Declared {
             value,
             policy: Policy::Enforce,
+            comments: Vec::new(),
         }
     }
 
@@ -936,6 +983,61 @@ mod tests {
                 (Current::Present(map([("X", text("0"))])), None),
             )]),
         );
+    }
+
+    #[test]
+    fn derive_hands_each_unit_the_comments_inside_it() {
+        let comment = |within: Vec<Within>, slot, text: &str| Comment {
+            within,
+            slot,
+            text: text.to_owned(),
+        };
+        let declaration: Declaration = [(
+            path("ci"),
+            Declared {
+                value: map([
+                    ("name", text("n")),
+                    ("run", Value::List(vec![text("a"), text("b")])),
+                ]),
+                policy: Policy::Enforce,
+                comments: vec![
+                    comment(vec![], Slot::Above, "on the table"),
+                    comment(
+                        vec![Within::Key("name".to_owned())],
+                        Slot::Above,
+                        "the name",
+                    ),
+                    comment(
+                        vec![Within::Key("run".to_owned()), Within::Index(1)],
+                        Slot::Trailing,
+                        "pin b",
+                    ),
+                ],
+            },
+        )]
+        .into_iter()
+        .collect();
+        let comments = |key: &str| {
+            units(
+                &schema(&[("ci.run", Identity::Set)]),
+                &declaration,
+                &document(map([])),
+                Format::Yaml,
+            )[key]
+                .1
+                .clone()
+                .unwrap()
+                .comments
+        };
+        assert_eq!(
+            comments("ci.name"),
+            [comment(vec![], Slot::Above, "the name")]
+        );
+        assert_eq!(
+            comments(r#"ci.run[="b"]"#),
+            [comment(vec![], Slot::Trailing, "pin b")]
+        );
+        assert_eq!(comments(r#"ci.run[="a"]"#), []);
     }
 
     #[test]
@@ -1107,6 +1209,7 @@ mod tests {
                         Some(Declared {
                             value: map([("name", text("new")), ("run", text("n"))]),
                             policy: Policy::CreateOnly,
+                            comments: Vec::new(),
                         }),
                     ),
                 ),
