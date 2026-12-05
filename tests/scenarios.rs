@@ -1031,7 +1031,7 @@ fn ac32_enforce_unit_switched_to_create_only_is_relabelled_seeded_then_released(
 }
 
 #[test]
-fn ac33_owned_yaml_compound_value_holding_a_comment_conflicts_instead_of_losing_it() {
+fn ac33_owned_yaml_compound_value_holding_a_comment_conflicts_on_removal_instead_of_losing_it() {
     let file = scratch("ac33").join("a.yaml");
     let created = applied(yaml(
         &file,
@@ -1042,27 +1042,32 @@ fn ac33_owned_yaml_compound_value_holding_a_comment_conflicts_instead_of_losing_
     let commented = "# above\nargs:\n  - a # pinned\n  - b\n";
     fs::write(&file, commented).unwrap();
 
-    for declaration in [
+    let plan = planned(
+        vec![yaml(&file, Declaration::default(), created.record.clone())],
+        Force::Off,
+    );
+    assert_eq!(
+        plan.conflicts().cloned().collect::<Vec<_>>(),
+        [Conflict {
+            unit: key("args"),
+            cause: Cause::Value(ValueCause::InnerComment),
+        }]
+    );
+    assert!(matches!(
+        meros::apply(plan),
+        Err(ApplyError::Conflicted { count: 1 })
+    ));
+    assert_eq!(bytes(&file), commented.as_bytes());
+
+    applied(yaml(
+        &file,
         enforce([("args", list([text("c")]))]),
-        Declaration::default(),
-    ] {
-        let plan = planned(
-            vec![yaml(&file, declaration, created.record.clone())],
-            Force::Off,
-        );
-        assert_eq!(
-            plan.conflicts().cloned().collect::<Vec<_>>(),
-            [Conflict {
-                unit: key("args"),
-                cause: Cause::Value(ValueCause::InnerComment),
-            }]
-        );
-        assert!(matches!(
-            meros::apply(plan),
-            Err(ApplyError::Conflicted { count: 1 })
-        ));
-        assert_eq!(bytes(&file), commented.as_bytes());
-    }
+        created.record,
+    ));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "# above\nargs:\n  - c # pinned\n"
+    );
 }
 
 #[test]
@@ -1638,5 +1643,36 @@ fn ac44_a_shape_change_conflicts_once_someone_else_edited_the_value() {
             unit: key("run[=\"build\"]"),
             cause: Cause::WrongContainerKind,
         }))
+    );
+}
+
+#[test]
+fn ac45_a_yaml_value_the_tool_owns_keeps_the_comments_inside_it_when_replaced() {
+    let file = scratch("ac45").join("ci.yml");
+    let steps = |sha: &str| {
+        enforce([(
+            "jobs.gate.steps",
+            list([
+                map([("uses", text(&format!("actions/checkout@{sha}")))]),
+                map([("run", text("mise run check"))]),
+            ]),
+        )])
+    };
+    let first = applied(yaml(&file, steps("aaa"), Record::default()));
+    let written = String::from_utf8(bytes(&file)).unwrap();
+    fs::write(
+        &file,
+        written.replace("actions/checkout@aaa", "actions/checkout@aaa # v4.2.0"),
+    )
+    .unwrap();
+
+    let second = applied(yaml(&file, steps("bbb"), first.record));
+    assert_eq!(
+        second.outcomes.get(&key("jobs.gate.steps")),
+        Some(&Outcome::Replaced)
+    );
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "jobs:\n  gate:\n    steps:\n      - uses: actions/checkout@bbb # v4.2.0\n      - run: \"mise run check\"\n"
     );
 }

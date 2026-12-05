@@ -26,7 +26,8 @@ pub enum ValueCause {
     ForeignEdit,
     /// Another writer deleted a recorded value.
     ForeignDeletion,
-    /// An owned compound value to replace or remove holds a comment.
+    /// An owned compound value to replace or remove holds a comment; a YAML value only to
+    /// remove, since a YAML replace keeps the comments inside.
     InnerComment,
 }
 
@@ -476,7 +477,8 @@ impl Decide<'_> {
                 }
                 Some(_) => {
                     let replace = Write::Replace(value.clone());
-                    match (self.mine(), self.commented) {
+                    let commented = self.commented && !self.format.keeps_inner_comments();
+                    match (self.mine(), commented) {
                         (true, false) => decision(Outcome::Replaced, owned, Some(replace)),
                         (true, true) => {
                             self.value_conflict(ValueCause::InnerComment, replace, owned)
