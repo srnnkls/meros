@@ -222,6 +222,12 @@ pub enum AdoptError {
 /// Why `apply` failed.
 #[derive(Debug, Error)]
 pub enum ApplyError {
+    /// A target was read from bytes in memory; nothing was written.
+    #[error("{file} was read from memory and has no file to write")]
+    InMemory {
+        /// The target's file as declared.
+        file: PathBuf,
+    },
     /// The plan has unforced conflicts; nothing was written.
     #[error("the plan has {count} unforced conflicts")]
     Conflicted {

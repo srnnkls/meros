@@ -43,6 +43,11 @@ pub fn apply(plan: Plan) -> Result<Applied, ApplyError> {
 }
 
 pub(crate) fn apply_with(plan: Plan, fs: &mut impl Fs) -> Result<Applied, ApplyError> {
+    if let Some(target) = plan.targets.iter().find(|target| target.read.in_memory) {
+        return Err(ApplyError::InMemory {
+            file: target.read.target.file.clone(),
+        });
+    }
     let count = plan.conflicts().count();
     if count > 0 {
         return Err(ApplyError::Conflicted { count });

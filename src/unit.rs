@@ -6,7 +6,7 @@ use indexmap::map::Entry;
 use serde::{Deserialize, Serialize};
 
 use crate::comment::{Comment, Within, below};
-use crate::error::DeclarationError;
+use crate::error::{DeclarationError, FormatError};
 use crate::format::{Document, Format, Step, encodable};
 use crate::path::{Literal, Path, Segment};
 use crate::schema::{Identity, Schema};
@@ -156,6 +156,16 @@ pub enum Current {
     UnderScalar,
     /// The container is not the kind its identity needs.
     InWrongContainer,
+}
+
+/// Every unit `schema` addresses in `bytes`, each with what the document holds there.
+///
+/// # Errors
+///
+/// Fails when `bytes` cannot be parsed as `format`.
+pub fn units(format: Format, bytes: &[u8], schema: &Schema) -> Result<Vec<Unit>, FormatError> {
+    let document = crate::format::parse(format, bytes)?;
+    Ok(derive(schema, &Declaration::default(), &document, format))
 }
 
 /// Derives every unit the schema addresses in the document or the declaration, each with

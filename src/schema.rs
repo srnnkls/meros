@@ -100,6 +100,63 @@ impl Schema {
     }
 }
 
+impl Schema {
+    /// The schema every one of `documents` agrees on: each map `Members`, each list
+    /// `Atomic`. `None` when a path holds a map in one document and another value in
+    /// another.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a document cannot be parsed as `format`.
+    pub fn inferred(
+        format: crate::Format,
+        documents: &[&[u8]],
+    ) -> Result<Option<Self>, crate::FormatError> {
+        let mut kinds: std::collections::BTreeMap<Vec<String>, bool> =
+            std::collections::BTreeMap::new();
+        for bytes in documents {
+            let document = crate::format::parse(format, bytes)?;
+            let mut agree = true;
+            visit(&document.value, &mut Vec::new(), &mut |path, map| {
+                if !path.is_empty() && *kinds.entry(path.to_vec()).or_insert(map) != map {
+                    agree = false;
+                }
+            });
+            if !agree {
+                return Ok(None);
+            }
+        }
+        Ok(Some(
+            kinds
+                .into_iter()
+                .filter(|(_, map)| *map)
+                .map(|(keys, _)| {
+                    (
+                        Path {
+                            segments: keys.into_iter().map(Segment::Key).collect(),
+                        },
+                        Identity::Members,
+                    )
+                })
+                .collect(),
+        ))
+    }
+}
+
+/// Calls `found` with every path in `value` and whether a map stands there.
+fn visit(value: &crate::Value, path: &mut Vec<String>, found: &mut impl FnMut(&[String], bool)) {
+    let crate::Value::Map(members) = value else {
+        found(path, false);
+        return;
+    };
+    found(path, true);
+    for (key, member) in members {
+        path.push(key.clone());
+        visit(member, path, found);
+        path.pop();
+    }
+}
+
 impl FromIterator<(Path, Identity)> for Schema {
     fn from_iter<I: IntoIterator<Item = (Path, Identity)>>(entries: I) -> Self {
         Self {

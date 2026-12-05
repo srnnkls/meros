@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::error::ReadError;
@@ -41,8 +41,62 @@ pub fn read(targets: Vec<Target>) -> Result<Snapshot, ReadError> {
                 real,
             });
         }
-        snapshots.push(TargetSnapshot { target, real, file });
+        snapshots.push(TargetSnapshot {
+            target,
+            real,
+            file,
+            in_memory: false,
+        });
         identities.push(identity);
+    }
+    Ok(Snapshot { targets: snapshots })
+}
+
+/// Parses and validates each target from the bytes given for it, `None` for an absent
+/// file, without touching the filesystem. A plan of the snapshot yields its documents;
+/// `apply` refuses it.
+///
+/// # Errors
+///
+/// Fails when a target's bytes cannot be parsed or a schema or declaration is invalid.
+pub fn read_bytes(targets: Vec<(Target, Option<Vec<u8>>)>) -> Result<Snapshot, ReadError> {
+    let mut snapshots = Vec::with_capacity(targets.len());
+    for (target, bytes) in targets {
+        target
+            .schema
+            .validate()
+            .map_err(|source| ReadError::Schema {
+                file: target.file.clone(),
+                source,
+            })?;
+        target
+            .declaration
+            .validate(&target.schema, target.format)
+            .map_err(|source| ReadError::Declaration {
+                file: target.file.clone(),
+                source,
+            })?;
+        let file = match bytes {
+            None => FileState::Absent,
+            Some(bytes) => {
+                let document =
+                    format::parse(target.format, &bytes).map_err(|source| ReadError::Parse {
+                        file: target.file.clone(),
+                        source,
+                    })?;
+                FileState::Present {
+                    bytes,
+                    permissions: fs::Permissions::from_mode(0o644),
+                    document,
+                }
+            }
+        };
+        snapshots.push(TargetSnapshot {
+            real: target.file.clone(),
+            target,
+            file,
+            in_memory: true,
+        });
     }
     Ok(Snapshot { targets: snapshots })
 }

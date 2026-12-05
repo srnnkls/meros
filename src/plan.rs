@@ -1415,6 +1415,7 @@ mod tests {
                     permissions: PermissionsExt::from_mode(0o644),
                     document,
                 },
+                in_memory: false,
             }],
         }
     }

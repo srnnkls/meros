@@ -106,6 +106,15 @@ pub enum Entry {
 }
 
 impl Entry {
+    /// The `Owned` entry of `value` as `format` holds it; `None` for a value without a
+    /// canonical projection.
+    #[must_use]
+    pub fn owned(value: &crate::Value, format: crate::Format) -> Option<Self> {
+        crate::value::canonical_hash(value, format)
+            .ok()
+            .map(|hash| Self::Owned { hash })
+    }
+
     /// The canonical hash of the written value.
     #[must_use]
     pub fn hash(&self) -> &[u8; 32] {

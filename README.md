@@ -80,6 +80,8 @@ An apply has three steps, and only the first and last touch the filesystem:
 2. `plan` is a pure function of the snapshot and force. It decides every outcome, conflicts included, produces each new document and re-parses it, and builds each new record. A target whose re-parsed document differs outside its planned units fails verification. `Plan::conflicts` and `Plan::documents` serve checks and diffs.
 3. `apply` refuses a plan with an unforced conflict or a failed verification and writes nothing. Otherwise it rechecks every target's bytes against the snapshot before the first rename and again right before each target's own rename, and replaces each file atomically through a temporary file in its directory, keeping its mode. A symlink stays a symlink; the resolved file changes. A missing target is created with its parent directories and only the created units, and only if it is still missing; no file is created when nothing would be written. A target found changed stops the apply there, and the error carries the new records of every target already replaced and of every target whose record changed without a write.
 
+`read_bytes` builds a snapshot from bytes held in memory instead of files, for a caller that merges versions of a document: its plan yields `Plan::documents`, and `apply` refuses it. `units` lists what a schema addresses in a document, `Schema::inferred` gives the schema several versions agree on, every map `Members` and every list `Atomic`, and `Entry::owned` the record entry of a value.
+
 `apply` returns a new record and the outcomes for every target. `Owned` entries are hashed from the written document, or from the read document when nothing was written; `Seeded` entries keep the hash they were recorded with.
 
 ## Adopting values

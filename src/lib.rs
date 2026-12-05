@@ -27,10 +27,10 @@ pub use error::{
 pub use format::Format;
 pub use path::Path;
 pub use plan::{Cause, Conflict, Force, Notice, Outcome, Plan, TargetPlan, ValueCause, plan};
-pub use read::read;
+pub use read::{read, read_bytes};
 pub use record::{Entry, Record, Scheme};
 pub use schema::{Identity, Schema};
-pub use unit::{Current, Declaration, Declared, Policy, Unit, UnitKey};
+pub use unit::{Current, Declaration, Declared, Policy, Unit, UnitKey, units};
 pub use value::{Datetime, DatetimeKind, Value};
 
 use format::Document;
@@ -61,6 +61,8 @@ struct TargetSnapshot {
     target: Target,
     real: PathBuf,
     file: FileState,
+    /// Read from bytes in memory: a plan of it serves only its documents.
+    in_memory: bool,
 }
 
 #[derive(Debug, Clone)]
