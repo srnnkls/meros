@@ -1220,6 +1220,56 @@ fn adopted_unit_is_mine_for_a_later_plan_until_the_user_edits_it() {
 }
 
 #[test]
+fn adopting_a_scalar_where_a_table_is_declared_lets_the_table_replace_it() {
+    let file = scratch("adopt-scalar").join("mise.toml");
+    fs::write(&file, "[tools]\nrust = \"1.100.1\"\n").unwrap();
+    let declared = |record: Record| {
+        target(
+            &file,
+            Format::Toml,
+            schema([("tools.rust.components", Identity::Set)]),
+            enforce([
+                ("tools.rust.version", text("1.100.1")),
+                (
+                    "tools.rust.components",
+                    list([text("clippy"), text("rustfmt")]),
+                ),
+            ]),
+            record,
+        )
+    };
+
+    let refused = planned(vec![declared(Record::default())], Force::Off);
+    assert_eq!(
+        refused.conflicts().count(),
+        3,
+        "a scalar it did not write blocks the table"
+    );
+
+    let snapshot = meros::read(vec![declared(Record::default())]).unwrap();
+    let mut seen = Vec::new();
+    let adopted = meros::adopt(&snapshot, &file, |unit, value| {
+        seen.push((unit.as_str().to_owned(), value.clone()));
+        Some(Policy::Enforce)
+    })
+    .unwrap();
+    assert!(
+        seen.iter().all(|(_, value)| *value == text("1.100.1")),
+        "each blocked unit sees the scalar: {seen:?}"
+    );
+    assert_eq!(
+        serialized(&adopted),
+        json!({ "scheme": "meros-1", "entries": { "tools.rust": { "owned": hash("\"1.100.1\"") } } })
+    );
+
+    applied(declared(adopted));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "[tools]\nrust = { components = [\"clippy\", \"rustfmt\"], version = \"1.100.1\" }\n"
+    );
+}
+
+#[test]
 fn adopt_fails_on_an_unprojectable_value_and_writes_nothing() {
     let file = scratch("adopt-unprojectable").join("a.toml");
     let source = "[env]\nN = nan\n";

@@ -1100,6 +1100,24 @@ impl<'a> Planner<'a> {
     }
 }
 
+/// The scalar `document` holds where a container of the unit at `key` belongs, with its
+/// address: what adopting the unit takes over, so the plan builds the container in its place.
+pub(crate) fn blocking<'a>(
+    document: &'a Document,
+    format: Format,
+    key: &UnitKey,
+) -> Option<(UnitKey, &'a Value)> {
+    let hops = hops(key)?;
+    let Located::Missing { steps, found, .. } = locate(&document.value, &hops, format) else {
+        return None;
+    };
+    let held = value_at(&document.value, &steps)?;
+    if matches!(held, Value::Map(_) | Value::List(_)) {
+        return None;
+    }
+    Some((address(&hops[..found])?, held))
+}
+
 /// The comments `document` ends a line with where `unit` declares a comment ending that
 /// line: what adopting the unit takes over, so the declared ones replace them.
 pub(crate) fn superseded(document: &Document, format: Format, unit: &Unit) -> Vec<Comment> {

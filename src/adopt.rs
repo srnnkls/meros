@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::error::AdoptError;
-use crate::plan::superseded;
+use crate::plan::{blocking, superseded};
 use crate::record::{Entry, Record, Scheme};
 use crate::unit::{Current, Policy, UnitKey, derive};
 use crate::value::{Value, canonical_hash};
@@ -10,8 +10,9 @@ use crate::{FileState, Snapshot};
 /// Records the current values `accept` takes in `file`'s target, over its existing record,
 /// without writing: `Enforce` as `Owned`, `CreateOnly` as `Seeded`.
 ///
-/// `accept` sees every present unit the target's schema addresses; units it refuses keep
-/// their existing entries, as do entries without a current unit. An accepted unit's comments
+/// `accept` sees every present unit the target's schema addresses, and every unit a scalar
+/// stands where its container belongs, with that scalar, which it records in the unit's
+/// place; units it refuses keep their existing entries, as do entries without a current unit. An accepted unit's comments
 /// ending a line where its declaration ends that line with one are recorded as the tool's.
 ///
 /// # Errors
@@ -37,8 +38,15 @@ pub fn adopt(
     };
     if let FileState::Present { document, .. } = &read.file {
         for unit in derive(&target.schema, &target.declaration, document, target.format) {
-            let Current::Present(value) = &unit.current else {
-                continue;
+            let (key, value) = match &unit.current {
+                Current::Present(value) => (unit.key.clone(), value),
+                Current::UnderScalar | Current::InWrongContainer => {
+                    match blocking(document, target.format, &unit.key) {
+                        Some(blocked) => blocked,
+                        None => continue,
+                    }
+                }
+                Current::Absent | Current::Duplicated => continue,
             };
             let Some(policy) = accept(&unit.key, value) else {
                 continue;
@@ -46,7 +54,7 @@ pub fn adopt(
             let hash =
                 canonical_hash(value, target.format).map_err(|_| AdoptError::Unprojectable {
                     file: target.file.clone(),
-                    unit: unit.key.clone(),
+                    unit: key.clone(),
                 })?;
             let entry = match policy {
                 Policy::Enforce => Entry::Owned { hash },
@@ -59,7 +67,7 @@ pub fn adopt(
                 owned.sort();
                 owned.dedup();
             }
-            record.entries.insert(unit.key, entry);
+            record.entries.insert(key, entry);
         }
     }
     Ok(record)
