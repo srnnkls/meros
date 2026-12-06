@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use crate::error::AdoptError;
+use crate::plan::superseded;
 use crate::record::{Entry, Record, Scheme};
 use crate::unit::{Current, Policy, UnitKey, derive};
 use crate::value::{Value, canonical_hash};
@@ -10,7 +11,8 @@ use crate::{FileState, Snapshot};
 /// without writing: `Enforce` as `Owned`, `CreateOnly` as `Seeded`.
 ///
 /// `accept` sees every present unit the target's schema addresses; units it refuses keep
-/// their existing entries, as do entries without a current unit.
+/// their existing entries, as do entries without a current unit. An accepted unit's comments
+/// ending a line where its declaration ends that line with one are recorded as the tool's.
 ///
 /// # Errors
 ///
@@ -50,6 +52,13 @@ pub fn adopt(
                 Policy::Enforce => Entry::Owned { hash },
                 Policy::CreateOnly => Entry::Seeded { hash },
             };
+            let taken = superseded(document, target.format, &unit);
+            if !taken.is_empty() {
+                let owned = record.comments.entry(unit.key.clone()).or_default();
+                owned.extend(taken);
+                owned.sort();
+                owned.dedup();
+            }
             record.entries.insert(unit.key, entry);
         }
     }

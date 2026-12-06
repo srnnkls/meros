@@ -1100,6 +1100,34 @@ impl<'a> Planner<'a> {
     }
 }
 
+/// The comments `document` ends a line with where `unit` declares a comment ending that
+/// line: what adopting the unit takes over, so the declared ones replace them.
+pub(crate) fn superseded(document: &Document, format: Format, unit: &Unit) -> Vec<Comment> {
+    let (Some(declared), Some(hops)) = (&unit.declared, hops(&unit.key)) else {
+        return Vec::new();
+    };
+    let Located::Present(at, _) = locate(&document.value, &hops, format) else {
+        return Vec::new();
+    };
+    declared
+        .comments
+        .iter()
+        .filter(|comment| comment.slot == Slot::Trailing)
+        .filter_map(|comment| {
+            let text = document
+                .notes
+                .get(&steps(&at, &comment.within))?
+                .trailing
+                .clone()?;
+            Some(Comment {
+                within: comment.within.clone(),
+                slot: Slot::Trailing,
+                text,
+            })
+        })
+        .collect()
+}
+
 /// The position `within` leads to from `at`.
 fn steps(at: &[Step], within: &[Within]) -> Vec<Step> {
     at.iter()

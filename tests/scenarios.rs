@@ -1813,6 +1813,51 @@ fn ac47_a_comment_someone_took_out_or_wrote_stays_theirs() {
 }
 
 #[test]
+fn ac50_an_adopted_value_takes_the_declared_comment_ending_its_line() {
+    let file = scratch("ac50").join("ci.yml");
+    fs::write(
+        &file,
+        "steps:\n  - uses: mise@111 # v5.3.0\n  - uses: checkout@aaa # v4\n  - run: build # mine\n",
+    )
+    .unwrap();
+    let declared = |record: Record| {
+        yaml(
+            &file,
+            noted(
+                "steps",
+                list([
+                    map([("uses", text("mise@222"))]),
+                    map([("uses", text("checkout@aaa"))]),
+                    map([("run", text("build"))]),
+                ]),
+                &[
+                    (
+                        &[Within::Index(0), Within::Key("uses".to_owned())],
+                        Slot::Trailing,
+                        "v5.4.0",
+                    ),
+                    (
+                        &[Within::Index(1), Within::Key("uses".to_owned())],
+                        Slot::Trailing,
+                        "v4",
+                    ),
+                ],
+            ),
+            record,
+        )
+    };
+    let snapshot = meros::read(vec![declared(Record::default())]).unwrap();
+    let adopted = meros::adopt(&snapshot, &file, |_, _| Some(Policy::Enforce)).unwrap();
+
+    let synced = applied(declared(adopted));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "steps:\n  - uses: mise@222 # v5.4.0\n  - uses: checkout@aaa # v4\n  - run: build # mine\n"
+    );
+    assert_eq!(synced.record.comments[&key("steps")].len(), 2);
+}
+
+#[test]
 fn ac48_jsonc_values_get_line_comments_where_their_line_takes_one() {
     let file = scratch("ac48").join("settings.json");
     fs::write(&file, "{\n  \"keep\": true\n}\n").unwrap();
