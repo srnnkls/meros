@@ -32,7 +32,7 @@ pub enum PathError {
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UnitKeyError {
-    /// The text is not a unit key in the form meros writes.
+    /// The text is not a canonical path, optionally ending in one `[=<JSON>]` in RFC 8785 form.
     #[error("`{key}` is not a canonical unit key")]
     NotCanonical {
         /// The rejected text.
