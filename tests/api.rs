@@ -232,3 +232,13 @@ fn a_v0_5_2_record_round_trips_and_plans_as_it_did() {
         ]
     );
 }
+
+#[test]
+fn a_force_predicate_is_shareable_and_debugs_opaque() {
+    fn shareable<T: Clone + Send + Sync>(_: &T) {}
+
+    let force = Force::Select(std::sync::Arc::new(|_, _, _| true));
+    shareable(&force);
+    assert_eq!(format!("{force:?}"), "Select(..)");
+    assert_eq!(format!("{:?}", Force::On), "On");
+}

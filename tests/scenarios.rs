@@ -2880,3 +2880,93 @@ fn ac76_force_within_plans_a_forced_units_comment_as_force_on_does() {
     assert_eq!(forced, written(&Force::On));
     assert_eq!(forced.1, [b"a = \"x\" # seed\n".to_vec()]);
 }
+
+fn select(
+    predicate: impl Fn(&std::path::Path, &UnitKey, ValueCause) -> bool + Send + Sync + 'static,
+) -> Force {
+    Force::Select(std::sync::Arc::new(predicate))
+}
+
+#[test]
+fn ac77_force_select_forces_the_value_conflicts_its_predicate_accepts() {
+    let file = scratch("ac77").join("a.toml");
+    fs::write(
+        &file,
+        "[tool]\na = \"theirs\"\nb = \"theirs\"\nz = \"theirs\"\n",
+    )
+    .unwrap();
+    let declaration = enforce([
+        ("tool.a", text("mine")),
+        ("tool.b", text("mine")),
+        ("tool.c", text("mine")),
+        ("tool.z", text("mine")),
+    ]);
+    let deleted = record(&json!({ "tool.c": { "owned": hash("\"mine\"") } }));
+    let tool = path("tool");
+    let except = path("tool.z");
+    let force = select(move |_, key, cause| {
+        cause == ValueCause::ForeignEdit && key.starts_with(&tool) && !key.starts_with(&except)
+    });
+
+    let plan = planned(vec![toml(&file, declaration, deleted)], &force);
+    assert_eq!(
+        outcomes(&plan),
+        BTreeMap::from([
+            (key("tool.a"), Outcome::Forced(ValueCause::ForeignEdit)),
+            (key("tool.b"), Outcome::Forced(ValueCause::ForeignEdit)),
+            (
+                key("tool.c"),
+                Outcome::Conflict(Conflict {
+                    unit: key("tool.c"),
+                    cause: Cause::Value(ValueCause::ForeignDeletion),
+                })
+            ),
+            (key("tool.z"), value_conflict("tool.z")),
+        ])
+    );
+}
+
+#[test]
+fn ac78_force_select_never_sees_a_structural_conflict() {
+    let file = scratch("ac78").join("a.toml");
+    fs::write(&file, "tools = []\nports = [1, 1]\n").unwrap();
+    let schema = || schema([("tools", Identity::Set), ("ports", Identity::Set)]);
+    let declaration = enforce([
+        ("tools", list([text("a")])),
+        ("ports", list([Value::Integer(1)])),
+    ]);
+    let deleted = record(&json!({ "tools[=\"a\"]": { "owned": hash("\"a\"") } }));
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&calls);
+    let force = select(move |file, key, cause| {
+        seen.lock()
+            .unwrap()
+            .push((file.to_path_buf(), key.clone(), cause));
+        true
+    });
+
+    let plan = planned(
+        vec![target(&file, Format::Toml, schema(), declaration, deleted)],
+        &force,
+    );
+    let outcomes = outcomes(&plan);
+    assert_eq!(
+        outcomes.get(&key("tools[=\"a\"]")),
+        Some(&Outcome::Forced(ValueCause::ForeignDeletion))
+    );
+    assert_eq!(
+        outcomes.get(&key("ports[=1]")),
+        Some(&Outcome::Conflict(Conflict {
+            unit: key("ports[=1]"),
+            cause: Cause::Duplicate,
+        }))
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [(
+            file.clone(),
+            key("tools[=\"a\"]"),
+            ValueCause::ForeignDeletion
+        )]
+    );
+}
