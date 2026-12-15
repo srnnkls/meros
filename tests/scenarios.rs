@@ -2723,3 +2723,22 @@ fn ac70_a_user_comment_a_removal_moves_into_a_declared_slot_stays_theirs() {
         assert_eq!(again.documents().count(), 0, "{format:?}");
     }
 }
+
+#[test]
+fn ac71_removing_the_last_jsonc_member_keeps_a_comment_before_the_bracket() {
+    let file = scratch("ac71").join("settings.json");
+    let declared = |declaration: Declaration, record: Record| {
+        target(&file, Format::Json, Schema::default(), declaration, record)
+    };
+    fs::write(&file, "{\"b\": 2}\n").unwrap();
+    let first = applied(declared(
+        enforce([("a", Value::Integer(1))]),
+        Record::default(),
+    ));
+    fs::write(&file, "{\"b\": 2, \"a\": 1 /* why */}\n").unwrap();
+    applied(declared(Declaration::default(), first.record));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "{\"b\": 2 /* why */}\n"
+    );
+}

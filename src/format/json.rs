@@ -525,17 +525,29 @@ fn remove_keeping_comments(root: &CstRootNode, node: &CstNode) -> Option<String>
     Some(text)
 }
 
-/// The text of `root` without `node` and its comma when a comment sits between them: the
-/// comment takes the member's place.
+/// The text of `root` without `node` and its comma, or a last member's previous comma, when a
+/// comment sits between the member and that comma or its closing bracket: the comment stays.
 fn remove_before_inner_comment(root: &CstRootNode, node: &CstNode) -> Option<String> {
-    let comma = node.trailing_comma()?;
+    let comma = node.trailing_comma();
     let comment = node
         .next_siblings()
-        .take_while(|part| !part.is_comma())
+        .take_while(|part| match comma {
+            Some(_) => !part.is_comma(),
+            None => part.is_trivia() && !part.is_newline(),
+        })
         .find(CstNode::is_comment)?;
+    let previous = node
+        .previous_siblings()
+        .find(|part| !part.is_trivia())
+        .filter(|part| comma.is_none() && part.is_comma());
     let mut text = root.to_string();
-    text.remove(offset(&comma.into()));
+    if let Some(comma) = comma {
+        text.remove(offset(&comma.into()));
+    }
     text.replace_range(offset(node)..offset(&comment), "");
+    if let Some(previous) = previous {
+        text.remove(offset(&previous));
+    }
     Some(text)
 }
 
