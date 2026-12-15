@@ -28,6 +28,18 @@ pub enum PathError {
     },
 }
 
+/// Why a text is not a canonical unit key.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UnitKeyError {
+    /// The text is not a unit key in the form meros writes.
+    #[error("`{key}` is not a canonical unit key")]
+    NotCanonical {
+        /// The rejected text.
+        key: String,
+    },
+}
+
 /// Why a schema is invalid.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SchemaError {
@@ -189,7 +201,14 @@ pub enum ReadError {
 
 /// Why `plan` failed.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum PlanError {
+    /// `Force::Within` names a file no target names.
+    #[error("no target names {file}")]
+    UnknownForceTarget {
+        /// The file as named in the force.
+        file: PathBuf,
+    },
     /// An adapter could not produce a target's new document.
     #[error("cannot edit {file}")]
     Edit {

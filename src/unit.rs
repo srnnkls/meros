@@ -6,7 +6,7 @@ use indexmap::map::Entry;
 use serde::{Deserialize, Serialize};
 
 use crate::comment::{Comment, Within, below};
-use crate::error::{DeclarationError, FormatError};
+use crate::error::{DeclarationError, FormatError, UnitKeyError};
 use crate::format::{Document, Format, Step, encodable};
 use crate::path::{Literal, Path, Segment};
 use crate::schema::{Identity, Schema};
@@ -115,20 +115,86 @@ impl FromIterator<(Path, Declared)> for Declaration {
 }
 
 /// A unit's canonical address: its path, plus `[field=literal]` for keyed elements
-/// or `[=<typed canonical JSON>]` for set elements.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct UnitKey(String);
+/// or `[=<typed canonical JSON>]` for set elements. Keys compare, order and hash by their
+/// text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct UnitKey {
+    text: String,
+    #[expect(dead_code, reason = "read by UnitKey::segments from PF-005")]
+    segments: Vec<Segment>,
+}
 
 impl UnitKey {
     pub(crate) fn of(path: &Path) -> Self {
-        Self(path.to_string())
+        Self {
+            text: path.to_string(),
+            segments: path.segments.clone(),
+        }
     }
 
     /// The key's canonical text.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.text
+    }
+
+    /// The key's segments, a set element last as `Segment::Element`.
+    #[must_use]
+    #[expect(clippy::todo, reason = "implemented by PF-005")]
+    pub fn segments(&self) -> &[Segment] {
+        todo!()
+    }
+
+    /// Whether `prefix` leads to this key, by the rule of `Path::starts_with`.
+    #[must_use]
+    #[expect(clippy::todo, reason = "implemented by PF-005")]
+    #[expect(unused_variables, reason = "implemented by PF-005")]
+    pub fn starts_with(&self, prefix: &Path) -> bool {
+        todo!()
+    }
+}
+
+impl PartialEq for UnitKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for UnitKey {}
+
+impl PartialOrd for UnitKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for UnitKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.text.cmp(&other.text)
+    }
+}
+
+impl std::hash::Hash for UnitKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+    }
+}
+
+impl From<UnitKey> for String {
+    fn from(key: UnitKey) -> Self {
+        key.text
+    }
+}
+
+impl TryFrom<String> for UnitKey {
+    type Error = UnitKeyError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Ok(Self {
+            text,
+            segments: Vec::new(),
+        })
     }
 }
 
@@ -265,7 +331,11 @@ impl<'a> Walk<'a> {
         } else {
             current
         };
-        match self.units.entry(UnitKey(key)) {
+        let key = UnitKey {
+            text: key,
+            segments: Vec::new(),
+        };
+        match self.units.entry(key) {
             Entry::Vacant(entry) => {
                 let key = entry.key().clone();
                 entry.insert(Unit {
@@ -808,7 +878,7 @@ fn keys(segments: &[Segment]) -> Option<Vec<String>> {
         .iter()
         .map(|segment| match segment {
             Segment::Key(key) => Some(key.clone()),
-            Segment::Select { .. } | Segment::Any => None,
+            Segment::Select { .. } | Segment::Any | Segment::Element(_) => None,
         })
         .collect()
 }

@@ -256,7 +256,7 @@ mod tests {
     }
 
     fn planned(targets: Vec<Target>) -> Plan {
-        plan(&read(targets).unwrap(), Force::Off).unwrap()
+        plan(&read(targets).unwrap(), &Force::Off).unwrap()
     }
 
     #[test]
