@@ -2680,3 +2680,46 @@ fn ac69_a_user_comment_a_value_edit_carries_into_a_declared_slot_stays_theirs() 
         "[t]\n# X\n# Y\nb = 2\n"
     );
 }
+
+#[test]
+fn ac70_a_user_comment_a_removal_moves_into_a_declared_slot_stays_theirs() {
+    for (format, name, user, expected) in [
+        (Format::Yaml, "c.yml", "# X\na: 1\nb: 2\n", "# X\nb: 2\n"),
+        (
+            Format::Toml,
+            "c.toml",
+            "# X\na = 1\nb = 2\n",
+            "# X\nb = 2\n",
+        ),
+        (
+            Format::Json,
+            "c.json",
+            "{\n  // X\n  \"a\": 1,\n  \"b\": 2\n}\n",
+            "{\n  // X\n  \"b\": 2\n}\n",
+        ),
+    ] {
+        let file = scratch("ac70").join(name);
+        let declared = |declaration: Declaration, record: Record| {
+            target(&file, format, Schema::default(), declaration, record)
+        };
+        let first = applied(declared(
+            enforce([("a", Value::Integer(1)), ("b", Value::Integer(2))]),
+            Record::default(),
+        ));
+        fs::write(&file, user).unwrap();
+        let x = || noted("b", Value::Integer(2), &[(&[], Slot::Above, "X")]);
+        let second = applied(declared(x(), first.record));
+        assert_eq!(
+            String::from_utf8(bytes(&file)).unwrap(),
+            expected,
+            "{format:?}"
+        );
+        assert!(
+            second.record.comments.is_empty(),
+            "{format:?}: {:?}",
+            second.record
+        );
+        let again = planned(vec![declared(x(), second.record)], Force::Off);
+        assert_eq!(again.documents().count(), 0, "{format:?}");
+    }
+}

@@ -215,7 +215,12 @@ fn plan_target(read: &TargetSnapshot, force: Force) -> Result<TargetPlan, PlanEr
     if planner.candidates.iter().any(|candidate| candidate.fresh) {
         let values: Vec<Edit> = edits
             .iter()
-            .filter(|edit| matches!(edit, Edit::Replace { .. } | Edit::Create { .. }))
+            .filter(|edit| {
+                matches!(
+                    edit,
+                    Edit::Replace { .. } | Edit::Create { .. } | Edit::Remove { .. }
+                )
+            })
             .cloned()
             .collect();
         if let Some(valued) = format::edit(target.format, bytes, &values)
@@ -1062,7 +1067,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Drops each declared comment the tool did not own that `valued`, the document with only
-    /// the values edited, already holds where it is declared, with the edit that would put it
+    /// the values edited and removed, already holds where it is declared, with the edit that would put it
     /// in: the comment stays the user's. Whether it dropped any.
     fn leave_held(&mut self, valued: &Document) -> bool {
         let format = self.format;
