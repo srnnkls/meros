@@ -1728,11 +1728,20 @@ fn ac45_a_yaml_value_the_tool_owns_keeps_the_comments_inside_it_when_replaced() 
 }
 
 fn noted(at: &str, value: Value, comments: &[(&[Within], Slot, &str)]) -> Declaration {
+    noted_as(at, value, Policy::Enforce, comments)
+}
+
+fn noted_as(
+    at: &str,
+    value: Value,
+    policy: Policy,
+    comments: &[(&[Within], Slot, &str)],
+) -> Declaration {
     [(
         path(at),
         Declared {
             value,
-            policy: Policy::Enforce,
+            policy,
             comments: comments
                 .iter()
                 .map(|(within, slot, text)| Comment {
@@ -1856,10 +1865,14 @@ fn ac47_a_comment_someone_took_out_or_wrote_stays_theirs() {
     assert_eq!(
         plan.documents().count(),
         0,
-        "a held comment is taken over unwritten"
+        "a held comment is not written again"
     );
-    let adopted = meros::apply(plan).unwrap().targets.remove(0);
-    assert_eq!(adopted.record.comments.len(), 1);
+    let applied = meros::apply(plan).unwrap().targets.remove(0);
+    assert!(
+        applied.record.comments.is_empty(),
+        "a held comment stays theirs: {:?}",
+        applied.record
+    );
 }
 
 #[test]
@@ -1996,4 +2009,238 @@ fn ac49_toml_values_get_their_comments_and_keep_the_project_s() {
         "[package]\nname = \"a\"\n",
         "the tool's comments go with it"
     );
+}
+
+#[test]
+fn ac51_a_user_comment_a_declaration_later_matches_stays_theirs() {
+    let dir = scratch("ac51");
+    for (slot, user, bumped, dropped) in [
+        (
+            Slot::Trailing,
+            "steps:\n  - aaa # pinned\n",
+            "steps:\n  - bbb # pinned\n",
+            "steps:\n  - ccc # pinned\n",
+        ),
+        (
+            Slot::Above,
+            "steps:\n  # pinned\n  - aaa\n",
+            "steps:\n  # pinned\n  - bbb\n",
+            "steps:\n  # pinned\n  - ccc\n",
+        ),
+    ] {
+        let file = dir.join(format!("{slot:?}.yml"));
+        let declared = |sha: &str, slot: Option<Slot>, record: Record| {
+            let comments: Vec<(&[Within], Slot, &str)> = slot
+                .map(|slot| (&[Within::Index(0)][..], slot, "pinned"))
+                .into_iter()
+                .collect();
+            yaml(&file, noted("steps", list([text(sha)]), &comments), record)
+        };
+        let read = || String::from_utf8(bytes(&file)).unwrap();
+        let first = applied(declared("aaa", None, Record::default()));
+        fs::write(&file, user).unwrap();
+        let second = applied(declared("bbb", Some(slot), first.record));
+        assert_eq!(
+            read(),
+            bumped,
+            "the held comment is neither taken nor written again"
+        );
+        assert!(second.record.comments.is_empty(), "{:?}", second.record);
+        let third = applied(declared("ccc", None, second.record));
+        assert_eq!(read(), dropped, "a dropped declaration leaves it");
+        assert!(third.record.comments.is_empty(), "{:?}", third.record);
+    }
+}
+
+fn checkout(
+    file: &std::path::Path,
+    sha: &str,
+    above: &str,
+    version: &str,
+    record: Record,
+) -> Target {
+    let uses = [Within::Index(0), Within::Key("uses".to_owned())];
+    yaml(
+        file,
+        noted(
+            "steps",
+            list([map([("uses", text(&format!("checkout@{sha}")))])]),
+            &[
+                (&uses, Slot::Trailing, version),
+                (&[Within::Index(0)], Slot::Above, above),
+            ],
+        ),
+        record,
+    )
+}
+
+#[test]
+fn ac52_adopting_takes_over_the_declared_comments_above_a_value() {
+    let file = scratch("ac52").join("ci.yml");
+    fs::write(
+        &file,
+        "steps:\n  # check out\n  - uses: checkout@aaa # v1\n",
+    )
+    .unwrap();
+    let read = || String::from_utf8(bytes(&file)).unwrap();
+    let snapshot = meros::read(vec![checkout(
+        &file,
+        "aaa",
+        "check out",
+        "v1",
+        Record::default(),
+    )])
+    .unwrap();
+    let adopted = meros::adopt(&snapshot, &file, |_, _| Some(Policy::Enforce)).unwrap();
+    assert_eq!(adopted.comments[&key("steps")].len(), 2, "{adopted:?}");
+
+    let changed = applied(checkout(&file, "bbb", "checkout", "v2", adopted));
+    assert_eq!(
+        read(),
+        "steps:\n  # checkout\n  - uses: checkout@bbb # v2\n"
+    );
+    let plan = planned(
+        vec![checkout(&file, "bbb", "checkout", "v2", changed.record)],
+        Force::Off,
+    );
+    assert_eq!(plan.documents().count(), 0, "it converges");
+}
+
+#[test]
+fn ac53_adopting_leaves_a_comment_above_that_differs_from_the_declared_one() {
+    let file = scratch("ac53").join("ci.yml");
+    fs::write(
+        &file,
+        "steps:\n  # check out\n  - uses: checkout@aaa # v1\n",
+    )
+    .unwrap();
+    let snapshot = meros::read(vec![checkout(
+        &file,
+        "bbb",
+        "checkout",
+        "v2",
+        Record::default(),
+    )])
+    .unwrap();
+    let adopted = meros::adopt(&snapshot, &file, |_, _| Some(Policy::Enforce)).unwrap();
+    let changed = applied(checkout(&file, "bbb", "checkout", "v2", adopted));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "steps:\n  # check out\n  # checkout\n  - uses: checkout@bbb # v2\n",
+        "the user's comment stays theirs and the declared one goes above it"
+    );
+    let plan = planned(
+        vec![checkout(&file, "bbb", "checkout", "v2", changed.record)],
+        Force::Off,
+    );
+    assert_eq!(plan.documents().count(), 0);
+}
+
+#[test]
+fn ac54_a_create_only_unit_keeps_its_comment_records_until_released() {
+    let file = scratch("ac54").join("c.toml");
+    let seed = |comment: &str, record: Record| {
+        toml(
+            &file,
+            noted_as(
+                "a",
+                text("x"),
+                Policy::CreateOnly,
+                &[(&[], Slot::Trailing, comment)],
+            ),
+            record,
+        )
+    };
+    let read = || String::from_utf8(bytes(&file)).unwrap();
+    let seeded_comment = vec![Comment {
+        within: Vec::new(),
+        slot: Slot::Trailing,
+        text: "seed".to_owned(),
+    }];
+
+    fs::write(&file, "a = \"user\"\n").unwrap();
+    let foreign = applied(seed("seed", Record::default()));
+    assert_eq!(read(), "a = \"user\"\n", "a foreign value gets no comment");
+    assert!(foreign.record.comments.is_empty());
+
+    fs::write(&file, "").unwrap();
+    let seeded = applied(seed("seed", Record::default()));
+    assert_eq!(read(), "a = \"x\" # seed\n");
+    assert_eq!(seeded.record.comments[&key("a")], seeded_comment);
+
+    let relabeled = applied(seed("seed2", seeded.record));
+    assert_eq!(
+        read(),
+        "a = \"x\" # seed\n",
+        "a seeded comment is not relabeled"
+    );
+    assert_eq!(relabeled.record.comments[&key("a")], seeded_comment);
+
+    fs::write(&file, read().replace("\"x\"", "\"mine\"")).unwrap();
+    let edited = applied(seed("seed2", relabeled.record));
+    assert_eq!(edited.record.comments[&key("a")], seeded_comment);
+
+    let released = applied(toml(&file, Declaration::default(), edited.record));
+    assert_eq!(
+        read(),
+        "a = \"mine\" # seed\n",
+        "a release leaves the comment"
+    );
+    assert!(released.record.comments.is_empty());
+    assert!(released.record.entries.is_empty());
+}
+
+#[test]
+fn ac55_forcing_a_foreign_value_keeps_the_comment_it_holds() {
+    let file = scratch("ac55").join("c.toml");
+    let declared = |comments: &[(&[Within], Slot, &str)], record: Record| {
+        toml(&file, noted("a", text("x"), comments), record)
+    };
+    fs::write(&file, "a = \"user\" # why\n").unwrap();
+    let plan = planned(
+        vec![declared(&[(&[], Slot::Trailing, "why")], Record::default())],
+        Force::On,
+    );
+    assert_eq!(
+        outcomes(&plan),
+        BTreeMap::from([(key("a"), Outcome::Forced(ValueCause::ForeignEdit))])
+    );
+    let forced = meros::apply(plan).unwrap().targets.remove(0);
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "a = \"x\" # why\n"
+    );
+    assert!(forced.record.comments.is_empty(), "{:?}", forced.record);
+
+    applied(declared(&[], forced.record));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "a = \"x\" # why\n",
+        "the user's comment outlives its declaration"
+    );
+}
+
+#[test]
+fn ac56_a_unit_the_user_set_to_the_declared_value_drops_the_comment_records() {
+    let file = scratch("ac56").join("c.toml");
+    let declared = |value: &str, comment: &str, record: Record| {
+        toml(
+            &file,
+            noted("a", text(value), &[(&[], Slot::Trailing, comment)]),
+            record,
+        )
+    };
+    let first = applied(declared("x", "tool", Record::default()));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "a = \"x\" # tool\n"
+    );
+    fs::write(&file, "a = \"y\" # tool\n").unwrap();
+    let second = applied(declared("y", "tool2", first.record));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "a = \"y\" # tool\n"
+    );
+    assert!(second.record.entries.is_empty());
+    assert!(second.record.comments.is_empty());
 }
