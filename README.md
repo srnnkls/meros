@@ -18,7 +18,7 @@ meros handles TOML, JSON with comments (JSONC) and YAML. It runs on Unix only.
 - *Path* — taxis's grammar: TOML bare and quoted keys joined by `.`, and `[field=literal]` selectors with a TOML string, integer or boolean literal. There are no indexes. `[]`, meaning any element or member, appears only in schema paths.
 - *Schema* — the identity of each container path in one file. A path without an entry is one atomic unit.
 - *Declaration* — the desired value and policy per path for one file, expanded into units through the schema.
-- *Record* — what the tool last wrote in one file: a hash scheme and, per unit key, an `Owned` or `Seeded` entry holding the SHA-256 of the written value, plus the containers the tool created around its entries. It is a plain serde value that the caller stores.
+- *Record* — what the tool last wrote in one file: a hash scheme and, per unit key, an `Owned` or `Seeded` entry holding the SHA-256 of the written value, plus the containers the tool created around its entries. It is a plain serde value that the caller stores; a `meros-1` record with a key not in the canonical form meros writes fails to deserialize.
 - *Mine* — a unit is mine iff the record has an entry for it and the unit's current value hashes to that entry.
 - *Released* — the record entry is dropped and the file keeps the value.
 
@@ -73,6 +73,8 @@ Planning gives every unit one outcome:
 Conflict causes split in two. Value conflicts are a foreign edit (the unit holds a value that is not mine and differs from the declared one), a foreign deletion (another writer deleted a recorded value), and an inner comment (an owned compound value to replace or remove holds a comment; in YAML only to remove, and in TOML to remove or to replace with a value of another kind). Structural conflicts are a duplicated identity, a parent holding a non-table value where a table is needed, a container of the wrong kind, and an unhashable current value.
 
 `Force::On` is a planning input that turns value conflicts into writes reported as `Forced(cause)`. Structural conflicts stay conflicts under force.
+
+`Force::Within` forces selectively. It maps target files to path prefixes, and a value conflict is forced only when its target's file is listed and its unit key starts with one of that file's prefixes. Files compare with `Target::file` by `PathBuf` equality, as `adopt` compares them; a listed file no target names fails `plan` with `PlanError::UnknownForceTarget`. A unit key reads as its segments through `UnitKey::segments`: map keys, keyed elements and, last, a set element's canonical JSON. `UnitKey::starts_with` and `Path::starts_with` compare segment by segment, and a `[]` after the first segment matches any one segment, so `mcpServers[].env` holds for `mcpServers.search.env` while `plugin` does not hold for `plugins[="lint"]`.
 
 ## Reading, planning, applying
 
