@@ -146,6 +146,11 @@ fn read(bytes: &[u8]) -> Result<Entry, FormatError> {
     let text = std::str::from_utf8(bytes).map_err(syntax)?;
     let mut reader = Reader {
         text,
+        offsets: text
+            .char_indices()
+            .map(|(offset, _)| offset)
+            .chain([text.len()])
+            .collect(),
         events: Parser::new_from_str(text),
         scalars: Vec::new(),
         starts: Vec::new(),
@@ -234,10 +239,12 @@ fn syntax(error: impl Display) -> FormatError {
 
 struct Reader<'input> {
     text: &'input str,
+    /// The byte offset of each character position, and the text's length last.
+    offsets: Vec<usize>,
     events: Parser<'input, StrInput<'input>>,
     /// Character ranges of scalar content, where a `#` starts no comment.
     scalars: Vec<Range<usize>>,
-    /// The character position where each entry starts, in document order.
+    /// The character position where each entry starts, in document order, so ascending.
     starts: Vec<usize>,
 }
 
@@ -275,15 +282,10 @@ impl<'input> Reader<'input> {
             Event::Scalar(text, style, anchor, tag) => {
                 bare(anchor, tag.as_deref())?;
                 let end = self.cover(span, style);
-                let source: String = self
-                    .text
-                    .chars()
-                    .skip(span.start.index())
-                    .take(end - span.start.index())
-                    .collect();
+                let source = &self.text[self.offsets[span.start.index()]..self.offsets[end]];
                 let kept = match style {
-                    ScalarStyle::Literal | ScalarStyle::Folded => block_text(&source, &text),
-                    _ => (!source.contains('\n')).then_some(source),
+                    ScalarStyle::Literal | ScalarStyle::Folded => block_text(source, &text),
+                    _ => (!source.contains('\n')).then(|| source.to_owned()),
                 };
                 let value = match style {
                     ScalarStyle::Plain => resolve(&text),
@@ -349,6 +351,20 @@ impl<'input> Reader<'input> {
         }
     }
 
+    /// Whether the character position `index` is inside a scalar's content; scalars are
+    /// recorded in document order.
+    fn in_scalar(&self, index: usize) -> bool {
+        let after = self.scalars.partition_point(|scalar| scalar.start <= index);
+        after
+            .checked_sub(1)
+            .is_some_and(|last| self.scalars[last].contains(&index))
+    }
+
+    /// The text from the character position `start` on.
+    fn from(&self, start: usize) -> &'input str {
+        &self.text[self.offsets[start]..]
+    }
+
     /// Records a scalar's content, where a block scalar's header line and the rest of a quoted
     /// scalar's last line may end in a comment; the position where the scalar ends.
     fn cover(&mut self, span: Span, style: ScalarStyle) -> usize {
@@ -357,9 +373,8 @@ impl<'input> Reader<'input> {
         match style {
             ScalarStyle::Literal | ScalarStyle::Folded => {
                 start += self
-                    .text
+                    .from(start)
                     .chars()
-                    .skip(start)
                     .position(|char| char == '\n')
                     .unwrap_or_default();
             }
@@ -369,7 +384,7 @@ impl<'input> Reader<'input> {
                 } else {
                     '"'
                 };
-                let mut chars = self.text.chars().enumerate().skip(start + 1).peekable();
+                let mut chars = (start + 1..).zip(self.from(start + 1).chars()).peekable();
                 while let Some((index, char)) = chars.next() {
                     if quote == '"' && char == '\\' {
                         chars.next();
@@ -393,12 +408,9 @@ impl<'input> Reader<'input> {
     fn attach(&self) -> Vec<Comments> {
         let mut comments: Vec<Comments> = self.starts.iter().map(|_| Comments::default()).collect();
         for (position, alone, text) in self.comments() {
-            let trailed = self
-                .starts
-                .iter()
-                .rposition(|start| *start < position)
-                .filter(|_| !alone);
-            let above = match self.starts.iter().position(|start| *start >= position) {
+            let next = self.starts.partition_point(|start| *start < position);
+            let trailed = next.checked_sub(1).filter(|_| !alone);
+            let above = match (next < self.starts.len()).then_some(next) {
                 Some(0) if self.starts.get(1) == self.starts.first() => Some(1),
                 above => above,
             };
@@ -420,7 +432,7 @@ impl<'input> Reader<'input> {
         while let Some((index, char)) = chars.next() {
             match char {
                 '\n' => alone = true,
-                '#' if !self.scalars.iter().any(|scalar| scalar.contains(&index)) => {
+                '#' if !self.in_scalar(index) => {
                     let text: String = chars
                         .by_ref()
                         .map(|(_, char)| char)
