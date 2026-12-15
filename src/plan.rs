@@ -213,7 +213,7 @@ fn plan_target(read: &TargetSnapshot, force: Force) -> Result<TargetPlan, PlanEr
 
     let edits = planner.edits();
     let (write, verification) = if edits.is_empty() {
-        planner.own_comments(document);
+        planner.own_comments(document, None);
         (None, Verification::Verified)
     } else {
         let written =
@@ -222,8 +222,22 @@ fn plan_target(read: &TargetSnapshot, force: Force) -> Result<TargetPlan, PlanEr
                 source,
             })?;
         let parsed = format::parse(target.format, &written).ok();
+        let unplaced = planner
+            .candidates
+            .iter()
+            .any(|(.., fresh)| *fresh)
+            .then(|| {
+                let values: Vec<Edit> = edits
+                    .iter()
+                    .filter(|edit| matches!(edit, Edit::Replace { .. } | Edit::Create { .. }))
+                    .cloned()
+                    .collect();
+                format::edit(target.format, bytes, &values).ok()
+            })
+            .flatten()
+            .and_then(|values| format::parse(target.format, &values).ok());
         if let Some(parsed) = &parsed {
-            planner.own_comments(parsed);
+            planner.own_comments(parsed, unplaced.as_ref());
         }
         let verified = !planner.unresolved
             && parsed.is_some_and(|parsed| {
@@ -573,8 +587,8 @@ struct Planner<'a> {
     /// they stay declared, and those the written document holds as declared.
     comments: BTreeMap<UnitKey, Vec<Comment>>,
     /// The declared comments, by the unit's hops, that the plan owns where the written
-    /// document holds them.
-    candidates: Vec<(Vec<Hop>, UnitKey, Comment)>,
+    /// document holds them, each marked when the tool did not own it before.
+    candidates: Vec<(Vec<Hop>, UnitKey, Comment, bool)>,
     comment_edits: Vec<Edit>,
     replaces: Vec<(Vec<Step>, Value)>,
     creates: Vec<NewElement>,
@@ -773,7 +787,7 @@ impl<'a> Planner<'a> {
                 && (mine || !held(comment))
             {
                 self.candidates
-                    .push((hops.to_vec(), unit.key.clone(), comment.clone()));
+                    .push((hops.to_vec(), unit.key.clone(), comment.clone(), !mine));
             }
         }
         if !withheld.is_empty() {
@@ -1031,11 +1045,19 @@ impl<'a> Planner<'a> {
         )
     }
 
-    /// Records as owned each declared comment that `written` holds where it was declared.
-    fn own_comments(&mut self, written: &Document) {
-        for (hops, key, comment) in std::mem::take(&mut self.candidates) {
-            if let Located::Present(at, _) = locate(&written.value, &hops, self.format)
-                && holds(&written.notes, &steps(&at, &comment.within), &comment)
+    /// Records as owned each declared comment that `written` holds where it was declared,
+    /// except one the tool did not own that `unplaced`, the document with only the values
+    /// edited, already holds there.
+    fn own_comments(&mut self, written: &Document, unplaced: Option<&Document>) {
+        let held = |document: &Document, hops: &[Hop], comment: &Comment| {
+            matches!(
+                locate(&document.value, hops, self.format),
+                Located::Present(at, _) if holds(&document.notes, &steps(&at, &comment.within), comment)
+            )
+        };
+        for (hops, key, comment, fresh) in std::mem::take(&mut self.candidates) {
+            if held(written, &hops, &comment)
+                && !(fresh && unplaced.is_some_and(|unplaced| held(unplaced, &hops, &comment)))
             {
                 let owned = self.comments.entry(key).or_default();
                 if !owned.contains(&comment) {
