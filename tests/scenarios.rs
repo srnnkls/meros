@@ -2550,3 +2550,28 @@ fn ac65_removing_a_toml_table_moves_the_comment_ending_its_header() {
         "x = 0\n# keep t\n\n# keep repos\n"
     );
 }
+
+#[test]
+fn ac66_a_user_comment_that_moves_with_its_element_stays_theirs() {
+    let file = scratch("ac66").join("ci.yml");
+    let declared = |value: Value, comments: &[(&[Within], Slot, &str)], record: Record| {
+        yaml(&file, noted("steps", value, comments), record)
+    };
+    let first = applied(declared(
+        list([text("a"), text("b")]),
+        &[],
+        Record::default(),
+    ));
+    fs::write(&file, "steps:\n  # pinned\n  - a\n  - b\n").unwrap();
+    let pinned: &[(&[Within], Slot, &str)] = &[(&[Within::Index(1)], Slot::Above, "pinned")];
+    let inserted = applied(declared(
+        list([text("x"), text("a"), text("b")]),
+        pinned,
+        first.record,
+    ));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "steps:\n  - x\n  # pinned\n  - a\n  - b\n"
+    );
+    assert!(inserted.record.comments.is_empty(), "{:?}", inserted.record);
+}
