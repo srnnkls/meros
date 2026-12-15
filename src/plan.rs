@@ -235,7 +235,8 @@ fn plan_target(read: &TargetSnapshot, force: Force) -> Result<TargetPlan, PlanEr
         } else {
             Verification::Failed
         };
-        (Some(written), verification)
+        let unchanged = verified && written == bytes;
+        ((!unchanged).then_some(written), verification)
     };
     let containers = planner.containers();
     Ok(TargetPlan {
@@ -692,8 +693,7 @@ impl<'a> Planner<'a> {
             (Write::Create(value), Some(Located::Missing { steps, found, .. }), Some(hops))
                 if reshaped =>
             {
-                self.reshape(steps, hops, found, value);
-                None
+                self.reshape(steps, hops, found, value)
             }
             (
                 Write::Create(value),
@@ -877,7 +877,13 @@ impl<'a> Planner<'a> {
 
     /// Replaces the scalar the tool owns at `at` with the container the units below it build,
     /// `value` at `hops` past the first `found`.
-    fn reshape(&mut self, at: Vec<Step>, hops: &[Hop], found: usize, value: Value) {
+    fn reshape(
+        &mut self,
+        at: Vec<Step>,
+        hops: &[Hop],
+        found: usize,
+        value: Value,
+    ) -> Option<Vec<Step>> {
         self.created.extend(address(&hops[..found]));
         let rest = &hops[found..];
         let index = self
@@ -893,7 +899,9 @@ impl<'a> Planner<'a> {
                 self.replaces.push((at, empty));
                 self.replaces.len() - 1
             });
-        insert(&mut self.replaces[index].1, rest, value);
+        let (at, container) = &mut self.replaces[index];
+        insert(container, rest, value);
+        placed_in(at, container, rest, self.format)
     }
 
     /// The created containers some recorded entry still lies in.
@@ -1010,15 +1018,17 @@ impl<'a> Planner<'a> {
             .iter()
             .filter(|create| create.at == at)
             .count();
-        let inner = &rest[split + 1..];
-        (!inner.iter().any(Hop::in_list)).then(|| {
-            at[..at.len() - 1]
-                .iter()
-                .cloned()
-                .chain([Step::Index(index + before)])
-                .chain(inner.iter().filter_map(key_step))
-                .collect()
-        })
+        let element: Vec<Step> = at[..at.len() - 1]
+            .iter()
+            .cloned()
+            .chain([Step::Index(index + before)])
+            .collect();
+        placed_in(
+            &element,
+            &self.creates[created].value,
+            &rest[split + 1..],
+            self.format,
+        )
     }
 
     /// Records as owned each declared comment that `written` holds where it was declared.
@@ -1193,6 +1203,14 @@ fn address(hops: &[Hop]) -> Option<UnitKey> {
         })
         .collect::<Option<_>>()?;
     Some(UnitKey::of(&Path { segments }))
+}
+
+/// The position `hops` lead to inside `value`, a value placed at `at`.
+fn placed_in(at: &[Step], value: &Value, hops: &[Hop], format: Format) -> Option<Vec<Step>> {
+    match locate(value, hops, format) {
+        Located::Present(steps, _) => Some([at, &steps].concat()),
+        Located::Missing { .. } | Located::Duplicated => None,
+    }
 }
 
 fn key_step(hop: &Hop) -> Option<Step> {
