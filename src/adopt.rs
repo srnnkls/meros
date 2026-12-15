@@ -12,8 +12,9 @@ use crate::{FileState, Snapshot};
 ///
 /// `accept` sees every present unit the target's schema addresses, and every unit a scalar
 /// stands where its container belongs, with that scalar, which it records in the unit's
-/// place; units it refuses keep their existing entries, as do entries without a current unit. An accepted unit's comments
-/// ending a line where its declaration ends that line with one are recorded as the tool's.
+/// place; units it refuses keep their existing entries, as do entries without a current unit.
+/// An accepted unit's comments ending a line where its declaration ends that line with one,
+/// and the declared comments it holds above a value, are recorded as the tool's.
 ///
 /// # Errors
 ///

@@ -630,17 +630,23 @@ impl<'a> Planner<'a> {
                 }
                 _ => false,
             };
-        let decision = Decide {
+        let decide = Decide {
             unit,
             entry,
             commented,
             reshaped,
             force: self.force,
             format: self.format,
-        }
-        .decide();
+        };
+        let mine = decide.mine() && !matches!(entry, Some(Entry::Seeded { .. }));
+        let decision = decide.decide();
         let conflicted = matches!(decision.outcome, Some(Outcome::Conflict(_)));
-        let released = matches!(decision.outcome, Some(Outcome::Released));
+        let commenting = mine
+            || matches!(
+                decision.outcome,
+                Some(Outcome::Created | Outcome::Removed | Outcome::Forced(_))
+            );
+        let kept = decision.entry.is_some() && !commenting;
         if let Some(outcome) = decision.outcome {
             self.outcomes.insert(unit.key.clone(), outcome);
         }
@@ -652,9 +658,9 @@ impl<'a> Planner<'a> {
             None => read.clone(),
             Some(write) => self.write(write, located, hops, reshaped),
         };
-        if conflicted && !owned.is_empty() {
+        if (conflicted || kept) && !owned.is_empty() {
             self.comments.insert(unit.key.clone(), owned.to_vec());
-        } else if !conflicted && !released {
+        } else if commenting && !conflicted {
             self.comment(
                 unit,
                 hops,
@@ -716,7 +722,8 @@ impl<'a> Planner<'a> {
     /// Plans the comments of a unit, read at `read` and placed at `placed` once the value is
     /// written: owned comments still held are taken out when the value is rewritten or they
     /// are no longer declared; an owned comment someone took out or changed stays out and
-    /// recorded while declared; declared comments go in at `placed` unless held already.
+    /// recorded while declared; declared comments go in at `placed` unless held already, and
+    /// a held comment the tool does not own stays the user's.
     fn comment(
         &mut self,
         unit: &Unit,
@@ -753,7 +760,8 @@ impl<'a> Planner<'a> {
             .iter()
             .filter(|comment| !withheld.contains(comment))
         {
-            let kept = held(comment) && !rewritten;
+            let mine = owned.contains(comment);
+            let kept = held(comment) && (!rewritten || !mine);
             if let (false, Some(at)) = (kept, placed) {
                 self.comment_edits.push(Edit::Comment {
                     at: steps(at, &comment.within),
@@ -761,7 +769,9 @@ impl<'a> Planner<'a> {
                     text: comment.text.clone(),
                 });
             }
-            if let Some(hops) = hops {
+            if let Some(hops) = hops
+                && (mine || !held(comment))
+            {
                 self.candidates
                     .push((hops.to_vec(), unit.key.clone(), comment.clone()));
             }
@@ -1119,7 +1129,8 @@ pub(crate) fn blocking<'a>(
 }
 
 /// The comments `document` ends a line with where `unit` declares a comment ending that
-/// line: what adopting the unit takes over, so the declared ones replace them.
+/// line, and the declared comments it holds above a value: what adopting the unit takes over,
+/// so the declared ones replace them.
 pub(crate) fn superseded(document: &Document, format: Format, unit: &Unit) -> Vec<Comment> {
     let (Some(declared), Some(hops)) = (&unit.declared, hops(&unit.key)) else {
         return Vec::new();
@@ -1130,8 +1141,14 @@ pub(crate) fn superseded(document: &Document, format: Format, unit: &Unit) -> Ve
     declared
         .comments
         .iter()
-        .filter(|comment| comment.slot == Slot::Trailing)
+        .filter(|comment| {
+            comment.slot == Slot::Trailing
+                || holds(&document.notes, &steps(&at, &comment.within), comment)
+        })
         .filter_map(|comment| {
+            if comment.slot == Slot::Above {
+                return Some(comment.clone());
+            }
             let text = document
                 .notes
                 .get(&steps(&at, &comment.within))?
