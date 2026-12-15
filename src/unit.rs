@@ -151,8 +151,8 @@ impl UnitKey {
     }
 }
 
-/// The segments of `text` when it is a unit key in the form meros writes: a path without
-/// `[]`, optionally ending in `[=<JSON>]` with the JSON in RFC 8785 form.
+/// The segments of `text` when it is a canonical path without `[]`, optionally ending in
+/// `[=<JSON>]` with the JSON in RFC 8785 form.
 fn parse_key(text: &str) -> Option<Vec<Segment>> {
     let element = |at: usize| {
         let json = text[at + 2..].strip_suffix(']')?;

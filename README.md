@@ -15,10 +15,10 @@ meros handles TOML, JSON with comments (JSONC) and YAML. It runs on Unix only.
 ## Concepts
 
 - *Unit* — one position in a document the tool may own: a key's whole value, one element of a list, or one member of a map. Its address is its path, plus `[field=literal]` for a keyed list element or `[=<typed canonical JSON>]` for a set element.
-- *Path* — taxis's grammar: TOML bare and quoted keys joined by `.`, and `[field=literal]` selectors with a TOML string, integer or boolean literal. There are no indexes. `[]`, meaning any element or member, appears only in schema paths.
+- *Path* — taxis's grammar: TOML bare and quoted keys joined by `.`, and `[field=literal]` selectors with a TOML string, integer or boolean literal. There are no indexes. `[]`, meaning any element or member, appears only in schema paths and force prefixes.
 - *Schema* — the identity of each container path in one file. A path without an entry is one atomic unit.
 - *Declaration* — the desired value and policy per path for one file, expanded into units through the schema.
-- *Record* — what the tool last wrote in one file: a hash scheme and, per unit key, an `Owned` or `Seeded` entry holding the SHA-256 of the written value, plus the containers the tool created around its entries. It is a plain serde value that the caller stores; a `meros-1` record with a key not in the canonical form meros writes fails to deserialize.
+- *Record* — what the tool last wrote in one file: a hash scheme and, per unit key, an `Owned` or `Seeded` entry holding the SHA-256 of the written value, plus the containers the tool created around its entries. It is a plain serde value that the caller stores; a `meros-1` record with a key that is not a canonical path, optionally ending in one `[=<JSON>]` in RFC 8785 form, fails to deserialize.
 - *Mine* — a unit is mine iff the record has an entry for it and the unit's current value hashes to that entry.
 - *Released* — the record entry is dropped and the file keeps the value.
 
