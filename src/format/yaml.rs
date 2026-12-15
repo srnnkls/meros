@@ -772,9 +772,9 @@ fn apply(root: &mut Entry, edit: &Edit) -> Option<()> {
                 format!("# {text}")
             };
             match slot {
-                Slot::Above if !comments.above.contains(&line) => comments.above.push(line),
+                Slot::Above => comments.above.push(line),
                 Slot::Trailing if comments.trailing.is_empty() => comments.trailing.push(line),
-                Slot::Above | Slot::Trailing => {}
+                Slot::Trailing => {}
             }
         }
     }

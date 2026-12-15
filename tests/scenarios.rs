@@ -2612,3 +2612,71 @@ fn ac68_removing_a_jsonc_member_keeps_a_comment_before_its_comma() {
         "{/* why */ \"b\": 2}\n"
     );
 }
+
+#[test]
+fn ac69_a_user_comment_a_value_edit_carries_into_a_declared_slot_stays_theirs() {
+    let file = scratch("ac69").join("ci.yml");
+    let declared = |comments: &[(&[Within], Slot, &str)], record: Record| {
+        yaml(
+            &file,
+            noted("steps", list([text("x"), text("a"), text("b")]), comments),
+            record,
+        )
+    };
+    let first = applied(yaml(
+        &file,
+        noted("steps", list([text("a"), text("b")]), &[]),
+        Record::default(),
+    ));
+    fs::write(&file, "steps:\n  #pinned\n  - a\n  - b\n").unwrap();
+    let inserted = applied(declared(
+        &[(&[Within::Index(1)], Slot::Above, "pinned")],
+        first.record,
+    ));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "steps:\n  - x\n  #pinned\n  - a\n  - b\n"
+    );
+    assert!(inserted.record.comments.is_empty(), "{:?}", inserted.record);
+    let changed = applied(declared(
+        &[(&[Within::Index(1)], Slot::Above, "other")],
+        inserted.record,
+    ));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "steps:\n  - x\n  #pinned\n  # other\n  - a\n  - b\n"
+    );
+    assert_eq!(changed.record.comments[&key("steps")].len(), 1);
+
+    let file = scratch("ac69").join("c.toml");
+    let table = |value: Value, comments: &[(&[Within], Slot, &str)], record: Record| {
+        toml(&file, noted("t", value, comments), record)
+    };
+    let first = applied(table(
+        map([("a", Value::Integer(1)), ("b", Value::Integer(2))]),
+        &[],
+        Record::default(),
+    ));
+    fs::write(&file, "[t]\n# X\na = 1\nb = 2\n").unwrap();
+    let b = [Within::Key("b".to_owned())];
+    let on_b = |text| [(&b[..], Slot::Above, text)];
+    let merged = applied(table(
+        map([("b", Value::Integer(2))]),
+        &on_b("X"),
+        first.record,
+    ));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "[t]\n# X\nb = 2\n"
+    );
+    assert!(merged.record.comments.is_empty(), "{:?}", merged.record);
+    applied(table(
+        map([("b", Value::Integer(2))]),
+        &on_b("Y"),
+        merged.record,
+    ));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "[t]\n# X\n# Y\nb = 2\n"
+    );
+}
