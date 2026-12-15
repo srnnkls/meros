@@ -2593,3 +2593,22 @@ fn ac67_a_large_yaml_file_reads_in_linear_time() {
     println!("{} bytes in {elapsed:?}", text.len());
     assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
 }
+
+#[test]
+fn ac68_removing_a_jsonc_member_keeps_a_comment_before_its_comma() {
+    let file = scratch("ac68").join("settings.json");
+    let declared = |declaration: Declaration, record: Record| {
+        target(&file, Format::Json, Schema::default(), declaration, record)
+    };
+    fs::write(&file, "{\"b\": 2}\n").unwrap();
+    let first = applied(declared(
+        enforce([("a", Value::Integer(1))]),
+        Record::default(),
+    ));
+    fs::write(&file, "{\"a\": 1 /* why */, \"b\": 2}\n").unwrap();
+    applied(declared(Declaration::default(), first.record));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "{/* why */ \"b\": 2}\n"
+    );
+}
