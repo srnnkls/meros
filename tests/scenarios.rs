@@ -2244,3 +2244,45 @@ fn ac56_a_unit_the_user_set_to_the_declared_value_drops_the_comment_records() {
     assert!(second.record.entries.is_empty());
     assert!(second.record.comments.is_empty());
 }
+
+#[test]
+fn ac57_removing_an_owned_toml_value_moves_the_comment_ending_its_line() {
+    let file = scratch("ac57").join("c.toml");
+    let first = applied(toml(&file, enforce([("a", text("x"))]), Record::default()));
+    fs::write(&file, "a = \"x\" # keep me, says the user\nb = 1\n").unwrap();
+    let plan = planned(
+        vec![toml(&file, Declaration::default(), first.record)],
+        Force::Off,
+    );
+    assert_eq!(
+        outcomes(&plan),
+        BTreeMap::from([(key("a"), Outcome::Removed)])
+    );
+    meros::apply(plan).unwrap();
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "# keep me, says the user\nb = 1\n"
+    );
+}
+
+#[test]
+fn ac58_replacing_an_array_of_tables_by_an_empty_list_moves_its_comments() {
+    let file = scratch("ac58").join("c.toml");
+    fs::write(
+        &file,
+        "x = 1\n\n[[servers]] # ours\nname = \"a\"\n\n[[servers]]\nname = \"b\" # pinned\n",
+    )
+    .unwrap();
+    let declared =
+        |servers: Value, record: Record| toml(&file, enforce([("servers", servers)]), record);
+    let held = list([map([("name", text("a"))]), map([("name", text("b"))])]);
+    let snapshot = meros::read(vec![declared(held, Record::default())]).unwrap();
+    let adopted = meros::adopt(&snapshot, &file, |_, _| Some(Policy::Enforce)).unwrap();
+    let plan = planned(vec![declared(list([]), adopted)], Force::Off);
+    assert_eq!(outcomes(&plan)[&key("servers")], Outcome::Replaced);
+    meros::apply(plan).unwrap();
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "x = 1\n# ours\n# pinned\nservers = []\n"
+    );
+}

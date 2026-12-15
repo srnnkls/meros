@@ -488,7 +488,7 @@ fn merge(document: &mut DocumentMut, at: &[Step], value: &Value) -> Option<()> {
 
 fn replace(document: &mut Item, at: &[Step], value: &Value) -> Option<()> {
     let item = locate(document, at)?;
-    let leading = match (&mut *item, value) {
+    let (leading, ending) = match (&mut *item, value) {
         (Item::Table(table), Value::Map(members)) => {
             table.clear();
             fill(table, members)?;
@@ -513,11 +513,27 @@ fn replace(document: &mut Item, at: &[Step], value: &Value) -> Option<()> {
             *old = tables(old.get(0), elements)?;
             return Some(());
         }
-        (Item::Table(table), _) => comments(table.decor()),
-        (Item::ArrayOfTables(old), _) => old
-            .get(0)
-            .map(|first| comments(first.decor()))
-            .unwrap_or_default(),
+        (Item::Table(table), _) => {
+            let mut leading = comments(table.decor());
+            entry_comments(table, &mut leading);
+            (
+                leading,
+                trailing(text(table.decor().suffix())).map(str::to_owned),
+            )
+        }
+        (Item::ArrayOfTables(old), _) => {
+            let mut leading = String::new();
+            for (index, table) in old.iter().enumerate() {
+                if index == 0 {
+                    leading.push_str(&comments(table.decor()));
+                } else {
+                    comment_lines(text(table.decor().prefix()), &mut leading);
+                }
+                comment_lines(text(table.decor().suffix()), &mut leading);
+                entry_comments(table, &mut leading);
+            }
+            (leading, None)
+        }
         (Item::None, _) => return None,
     };
     // The value changes representation, so its key takes the default spacing.
@@ -529,6 +545,14 @@ fn replace(document: &mut Item, at: &[Step], value: &Value) -> Option<()> {
         Item::Table(table) => {
             prepend(table.decor_mut(), &leading);
             String::new()
+        }
+        Item::Value(value) => {
+            if let Some(ending) = ending {
+                value
+                    .decor_mut()
+                    .set_suffix(format!(" {}", comment_line(&ending)));
+            }
+            leading
         }
         _ => leading,
     };
@@ -738,8 +762,8 @@ fn encode(value: &Value) -> Option<Toml> {
     })
 }
 
-/// Leading comments of a removed unit that no next key in its table takes, placed above
-/// the first header after `after`.
+/// Comments of a removed unit, above it and ending its line, that no next key in its table
+/// takes, placed above the first header after `after`.
 #[derive(Default)]
 struct Carried {
     comments: String,
@@ -793,7 +817,10 @@ fn remove_entry(table: &mut Table, key: &str) -> Option<Carried> {
             after: removed.get(0).and_then(Table::position),
         },
         Item::Value(_) | Item::None => {
-            let comments = comments(removed_key.leaf_decor());
+            let mut comments = comments(removed_key.leaf_decor());
+            if let Item::Value(value) = &removed {
+                comment_lines(text(value.decor().suffix()), &mut comments);
+            }
             if let Some(next) = next {
                 prepend_line(table, &next, &comments)?;
                 return Some(Carried::default());
@@ -953,6 +980,63 @@ fn comments(decor: &Decor) -> String {
         Some(end) if prefix.contains('#') => prefix[..=end].to_owned(),
         _ => String::new(),
     }
+}
+
+/// Appends each comment in `raw`, text holding only whitespace, commas and comments, to
+/// `lines` as a line of its own.
+fn comment_lines(raw: &str, lines: &mut String) {
+    for line in raw.lines() {
+        if let Some(start) = line.find('#') {
+            lines.push_str(line[start..].trim_end());
+            lines.push('\n');
+        }
+    }
+}
+
+/// Appends every comment inside the entries of `table`, in order, to `lines`.
+fn entry_comments(table: &dyn TableLike, lines: &mut String) {
+    for (key, item) in table.iter() {
+        if let Some(key) = table.key(key) {
+            comment_lines(text(key.leaf_decor().prefix()), lines);
+            comment_lines(text(key.dotted_decor().prefix()), lines);
+            comment_lines(text(key.dotted_decor().suffix()), lines);
+        }
+        match item {
+            Item::Value(value) => value_comments(value, lines),
+            Item::Table(table) => {
+                comment_lines(text(table.decor().prefix()), lines);
+                comment_lines(text(table.decor().suffix()), lines);
+                entry_comments(table, lines);
+            }
+            Item::ArrayOfTables(tables) => {
+                for table in tables {
+                    comment_lines(text(table.decor().prefix()), lines);
+                    comment_lines(text(table.decor().suffix()), lines);
+                    entry_comments(table, lines);
+                }
+            }
+            Item::None => {}
+        }
+    }
+}
+
+/// Appends every comment beside and inside `value`, in order, to `lines`.
+fn value_comments(value: &Toml, lines: &mut String) {
+    comment_lines(text(value.decor().prefix()), lines);
+    match value {
+        Toml::Array(array) => {
+            for element in array {
+                value_comments(element, lines);
+            }
+            comment_lines(text(Some(array.trailing())), lines);
+        }
+        Toml::InlineTable(table) => {
+            entry_comments(table, lines);
+            comment_lines(text(Some(table.trailing())), lines);
+        }
+        _ => {}
+    }
+    comment_lines(text(value.decor().suffix()), lines);
 }
 
 fn prepend(decor: &mut Decor, comments: &str) {
@@ -1390,6 +1474,65 @@ items = ["a"]
                 }],
             ),
             "[tool]\n# about gone\nsub.x = 2\n\n[other]\ny = 2\n",
+        );
+    }
+
+    #[test]
+    fn edit_moves_the_comment_ending_a_removed_line() {
+        let remove = |keys: &[&str]| Edit::Remove { at: at(keys) };
+        assert_eq!(
+            edited("a = 1 # note\nb = 2\n", &[remove(&["a"])]),
+            "# note\nb = 2\n",
+        );
+        assert_eq!(
+            edited(
+                "[s]\nb = 2\na = 1 # note\n\n[t]\nk = 1\n",
+                &[remove(&["s", "a"])]
+            ),
+            "[s]\nb = 2\n# note\n\n[t]\nk = 1\n",
+        );
+        assert_eq!(
+            edited("x = 0\n[s]\na = 1 # note\n", &[remove(&["s", "a"])]),
+            "x = 0\n[s]\n# note\n",
+        );
+        assert_eq!(
+            edited(
+                "[t]\na = 1 # note\nb = 2\n",
+                &[Edit::Replace {
+                    at: at(&["t"]),
+                    value: map([("b", Value::Integer(3))]),
+                }],
+            ),
+            "[t]\n# note\nb = 3\n",
+        );
+    }
+
+    #[test]
+    fn edit_carries_the_comments_of_a_table_replaced_by_a_value() {
+        let replace = |keys: &[&str], value| Edit::Replace {
+            at: at(keys),
+            value,
+        };
+        assert_eq!(
+            edited(
+                "x = 0\n# about t\n[t] # hdr\nk = 1\n",
+                &[replace(&["t"], Value::Integer(5))]
+            ),
+            "x = 0\n# about t\nt = 5 # hdr\n",
+        );
+        assert_eq!(
+            edited(
+                "# head\n[[x]]\n# k\nk = 1 # t\n\n# second\n[[x]]\nk = 2\n",
+                &[replace(&["x"], Value::List(Vec::new()))]
+            ),
+            "# head\n# k\n# t\n# second\nx = []\n",
+        );
+        assert_eq!(
+            edited(
+                "[[x]]\n# k\nk = 1 # t\n",
+                &[replace(&["x"], Value::List(vec![Value::Integer(1)]))]
+            ),
+            "# k\n# t\nx = [1]\n",
         );
     }
 }
