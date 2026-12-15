@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2](https://github.com/srnnkls/meros/compare/v0.5.1...v0.5.2) - 2026-12-15
+
+### Bug Fixes
+
+- Keep a comment between the last JSONC member and the bracket
+- Judge a held comment after the removals too
+- Leave a user's comment the value edits carry into a declared slot
+- Keep a comment between a removed JSONC member and its comma
+- Read YAML in linear time
+- Judge a held comment where the value edits leave it
+- Move the comment ending a removed TOML table's header
+- Plan the comments of a seeded value that Enforce rewrites
+- Put no comments inside a TOML inline table
+- Keep the source text of untouched YAML scalars
+- Skip identical writes and place comments on the first run
+- Keep the comments on a removed JSONC member's line
+- Move the comments of removed and replaced TOML values
+- Keep a user's comment that a declared comment matches theirs
+
+### Documentation
+
+- Describe comment ownership and moved comments
+- Decide what meros takes from Kubernetes field ownership and Augeas
+
+
 ## [0.5.1](https://github.com/srnnkls/meros/compare/v0.5.0...v0.5.1) - 2026-12-06
 
 ### Bug Fixes
