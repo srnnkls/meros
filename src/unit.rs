@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::comment::{Comment, Within, below};
 use crate::error::{DeclarationError, FormatError, UnitKeyError};
 use crate::format::{Document, Format, Step, encodable};
-use crate::path::{Literal, Path, Segment};
+use crate::path::{Literal, Path, Segment, leads};
 use crate::schema::{Identity, Schema};
 use crate::value::{Value, canonical_hash, canonical_json};
 
@@ -121,7 +121,6 @@ impl FromIterator<(Path, Declared)> for Declaration {
 #[serde(into = "String", try_from = "String")]
 pub struct UnitKey {
     text: String,
-    #[expect(dead_code, reason = "read by UnitKey::segments from PF-005")]
     segments: Vec<Segment>,
 }
 
@@ -141,18 +140,37 @@ impl UnitKey {
 
     /// The key's segments, a set element last as `Segment::Element`.
     #[must_use]
-    #[expect(clippy::todo, reason = "implemented by PF-005")]
     pub fn segments(&self) -> &[Segment] {
-        todo!()
+        &self.segments
     }
 
     /// Whether `prefix` leads to this key, by the rule of `Path::starts_with`.
     #[must_use]
-    #[expect(clippy::todo, reason = "implemented by PF-005")]
-    #[expect(unused_variables, reason = "implemented by PF-005")]
     pub fn starts_with(&self, prefix: &Path) -> bool {
-        todo!()
+        leads(prefix.segments(), &self.segments)
     }
+}
+
+/// The segments of `text` when it is a unit key in the form meros writes: a path without
+/// `[]`, optionally ending in `[=<JSON>]` with the JSON in RFC 8785 form.
+fn parse_key(text: &str) -> Option<Vec<Segment>> {
+    let element = |at: usize| {
+        let json = text[at + 2..].strip_suffix(']')?;
+        let value: serde_json::Value = serde_json::from_str(json).ok()?;
+        if serde_json_canonicalizer::to_string(&value).ok()? != json {
+            return None;
+        }
+        let mut segments = Path::parse(&text[..at]).ok()?.segments;
+        segments.push(Segment::Element(json.to_owned()));
+        Some(segments)
+    };
+    let segments = text
+        .match_indices("[=")
+        .find_map(|(at, _)| element(at))
+        .or_else(|| Some(Path::parse(text).ok()?.segments))?;
+    let path = Path { segments };
+    let canonical = !path.segments.contains(&Segment::Any) && path.to_string() == text;
+    canonical.then_some(path.segments)
 }
 
 impl PartialEq for UnitKey {
@@ -191,10 +209,10 @@ impl TryFrom<String> for UnitKey {
     type Error = UnitKeyError;
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
-        Ok(Self {
-            text,
-            segments: Vec::new(),
-        })
+        match parse_key(&text) {
+            Some(segments) => Ok(Self { text, segments }),
+            None => Err(UnitKeyError::NotCanonical { key: text }),
+        }
     }
 }
 
@@ -325,17 +343,19 @@ impl<'a> Walk<'a> {
         (1..=self.steps.len()).any(|depth| self.document.duplicated.contains(&self.steps[..depth]))
     }
 
-    fn add(&mut self, key: String, current: Current, declared: Option<Declared>, duplicated: bool) {
+    fn add(
+        &mut self,
+        segments: Vec<Segment>,
+        current: Current,
+        declared: Option<Declared>,
+        duplicated: bool,
+    ) {
         let current = if duplicated {
             Current::Duplicated
         } else {
             current
         };
-        let key = UnitKey {
-            text: key,
-            segments: Vec::new(),
-        };
-        match self.units.entry(key) {
+        match self.units.entry(UnitKey::of(&Path { segments })) {
             Entry::Vacant(entry) => {
                 let key = entry.key().clone();
                 entry.insert(Unit {
@@ -425,7 +445,7 @@ impl<'a> Walk<'a> {
             };
             self.steps.truncate(depth);
             self.add(
-                key(&scope.address, &path),
+                extend(&scope.address, &path),
                 current,
                 Some(declared),
                 scope.duplicated,
@@ -597,12 +617,9 @@ impl<'a> Walk<'a> {
             }
         }
         for (json, (current, declared)) in elements {
-            self.add(
-                format!("{path}[={json}]"),
-                current,
-                declared,
-                container.duplicated,
-            );
+            let mut segments = path.segments.clone();
+            segments.push(Segment::Element(json));
+            self.add(segments, current, declared, container.duplicated);
         }
     }
 
@@ -656,7 +673,7 @@ impl<'a> Walk<'a> {
 
         let refined = self.refined(&container.schema);
         for (
-            key,
+            _,
             KeyedElement {
                 address,
                 copies,
@@ -671,7 +688,7 @@ impl<'a> Walk<'a> {
                     [(_, value)] => Current::Present((*value).clone()),
                     _ => Current::Duplicated,
                 };
-                self.add(key, current, declared, duplicated);
+                self.add(address, current, declared, duplicated);
                 continue;
             }
             let mut fields = declared.map_or_else(Vec::new, |declared| {
@@ -832,12 +849,7 @@ impl<'a> Walk<'a> {
             return;
         }
         let current = held.map_or_else(|held| held, |value| Current::Present(value.clone()));
-        self.add(
-            Path { segments: address }.to_string(),
-            current,
-            whole,
-            duplicated,
-        );
+        self.add(address, current, whole, duplicated);
     }
 
     /// A refined element's or member's declared fields, without its identity field.
@@ -893,13 +905,6 @@ fn extend(address: &[Segment], keys: &[String]) -> Vec<Segment> {
 
 fn extend_any(schema: &[Segment]) -> Vec<Segment> {
     schema.iter().cloned().chain([Segment::Any]).collect()
-}
-
-fn key(address: &[Segment], keys: &[String]) -> String {
-    Path {
-        segments: extend(address, keys),
-    }
-    .to_string()
 }
 
 fn locate<'a>(mut held: Held<'a>, keys: &[String]) -> Held<'a> {
