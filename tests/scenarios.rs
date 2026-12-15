@@ -2401,3 +2401,30 @@ fn ac61_comments_land_on_the_first_run_of_a_shape_change_or_a_nested_create() {
     let again = planned(vec![repos(created.record)], Force::Off);
     assert_eq!(again.documents().count(), 0);
 }
+
+#[test]
+fn ac62_an_owned_change_in_a_workflow_keeps_the_text_of_untouched_scalars() {
+    let file = scratch("ac62").join("ci.yml");
+    let workflow = "on: push\njobs:\n  test:\n    runs-on: 'ubuntu-latest'\n    steps:\n    - uses: actions/checkout@aaa # v4\n    - run: |\n        cargo test\n        cargo clippy\n";
+    fs::write(&file, workflow).unwrap();
+    let declared = |sha: &str, record: Record| {
+        yaml(
+            &file,
+            enforce([(
+                "jobs.test.steps",
+                list([
+                    map([("uses", text(&format!("actions/checkout@{sha}")))]),
+                    map([("run", text("cargo test\ncargo clippy\n"))]),
+                ]),
+            )]),
+            record,
+        )
+    };
+    let snapshot = meros::read(vec![declared("aaa", Record::default())]).unwrap();
+    let adopted = meros::adopt(&snapshot, &file, |_, _| Some(Policy::Enforce)).unwrap();
+    applied(declared("bbb", adopted));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "on: push\njobs:\n  test:\n    runs-on: 'ubuntu-latest'\n    steps:\n      - uses: actions/checkout@bbb # v4\n      - run: |\n          cargo test\n          cargo clippy\n"
+    );
+}
