@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::comment::{Comment, Slot, Within};
 use crate::error::PlanError;
@@ -11,8 +13,10 @@ use crate::unit::{Current, Declared, Policy, Unit, UnitKey, derive, element_key,
 use crate::value::{Value, canonical_hash, canonical_json};
 use crate::{FileState, Snapshot, TargetSnapshot};
 
+type Predicate = dyn Fn(&std::path::Path, &UnitKey, ValueCause) -> bool + Send + Sync;
+
 /// Whether planning overrides value conflicts.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub enum Force {
     /// Value conflicts stay conflicts.
@@ -23,6 +27,20 @@ pub enum Force {
     /// Value conflicts of units under one of the prefixes listed for their target's file,
     /// compared as `PathBuf`s with `Target::file`, are written; the rest stay conflicts.
     Within(BTreeMap<PathBuf, Vec<Path>>),
+    /// Value conflicts the predicate accepts, given the target's `Target::file`, the unit key
+    /// and the cause, are written; the rest stay conflicts.
+    Select(Arc<Predicate>),
+}
+
+impl fmt::Debug for Force {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Off => f.write_str("Off"),
+            Self::On => f.write_str("On"),
+            Self::Within(files) => f.debug_tuple("Within").field(files).finish(),
+            Self::Select(_) => f.debug_tuple("Select").finish_non_exhaustive(),
+        }
+    }
 }
 
 /// A conflict cause that force overrides.
@@ -415,24 +433,28 @@ enum Forcing<'a> {
     All,
     /// Those of units under one of these prefixes.
     Within(&'a [Path]),
+    /// Those the predicate accepts for this file.
+    Select(&'a std::path::Path, &'a Predicate),
 }
 
 impl<'a> Forcing<'a> {
-    fn of(force: &'a Force, file: &std::path::Path) -> Self {
+    fn of(force: &'a Force, file: &'a std::path::Path) -> Self {
         match force {
             Force::Off => Self::None,
             Force::On => Self::All,
             Force::Within(files) => files
                 .get(file)
                 .map_or(Self::None, |prefixes| Self::Within(prefixes)),
+            Force::Select(select) => Self::Select(file, select.as_ref()),
         }
     }
 
-    fn forces(self, key: &UnitKey) -> bool {
+    fn forces(self, key: &UnitKey, cause: ValueCause) -> bool {
         match self {
             Self::None => false,
             Self::All => true,
             Self::Within(prefixes) => prefixes.iter().any(|prefix| key.starts_with(prefix)),
+            Self::Select(file, select) => select(file, key, cause),
         }
     }
 }
@@ -579,7 +601,7 @@ impl Decide<'_> {
     }
 
     fn value_conflict(&self, cause: ValueCause, write: Write, written: Option<Entry>) -> Decision {
-        if self.force.forces(&self.unit.key) {
+        if self.force.forces(&self.unit.key, cause) {
             decision(Outcome::Forced(cause), written, Some(write))
         } else {
             self.conflict(Cause::Value(cause))

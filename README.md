@@ -76,6 +76,8 @@ Conflict causes split in two. Value conflicts are a foreign edit (the unit holds
 
 `Force::Within` forces selectively. It maps target files to path prefixes, and a value conflict is forced only when its target's file is listed and its unit key starts with one of that file's prefixes. Files compare with `Target::file` by `PathBuf` equality, as `adopt` compares them; a listed file no target names fails `plan` with `PlanError::UnknownForceTarget`. A unit key reads as its segments through `UnitKey::segments`: map keys, keyed elements and, last, a set element's canonical JSON. `UnitKey::starts_with` and `Path::starts_with` compare segment by segment, and a `[]` after the first segment matches any one segment, so `mcpServers[].env` holds for `mcpServers.search.env` while `plugin` does not hold for `plugins[="lint"]`.
 
+`Force::Select` takes a predicate for what prefixes cannot express, such as exclusions, patterns or one cause only. `plan` calls it once per value conflict with the target's `Target::file`, the unit key and the cause, and forces exactly the conflicts it returns `true` for. Structural conflicts never reach it.
+
 ## Reading, planning, applying
 
 An apply has three steps, and only the first and last touch the filesystem:
