@@ -808,13 +808,13 @@ fn remove_entry(table: &mut Table, key: &str) -> Option<Carried> {
     }
     Some(match removed {
         Item::Table(removed) => Carried {
-            comments: comments(removed.decor()),
+            comments: header_comments(removed.decor()),
             after: removed.position(),
         },
         Item::ArrayOfTables(removed) => Carried {
             comments: removed
                 .get(0)
-                .map(|first| comments(first.decor()))
+                .map(|first| header_comments(first.decor()))
                 .unwrap_or_default(),
             after: removed.get(0).and_then(Table::position),
         },
@@ -914,7 +914,7 @@ fn remove_table(tables: &mut ArrayOfTables, index: usize) -> Option<Carried> {
     }
     let removed = tables.remove(index);
     Some(Carried {
-        comments: comments(removed.decor()),
+        comments: header_comments(removed.decor()),
         after: removed.position(),
     })
 }
@@ -982,6 +982,13 @@ fn comments(decor: &Decor) -> String {
         Some(end) if prefix.contains('#') => prefix[..=end].to_owned(),
         _ => String::new(),
     }
+}
+
+/// The comment lines above a table header and the comment ending its line.
+fn header_comments(decor: &Decor) -> String {
+    let mut lines = comments(decor);
+    comment_lines(text(decor.suffix()), &mut lines);
+    lines
 }
 
 /// Appends each comment in `raw`, text holding only whitespace, commas and comments, to

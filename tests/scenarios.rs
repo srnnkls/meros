@@ -2508,3 +2508,45 @@ fn ac64_a_seeded_value_switched_to_enforce_has_its_comments_planned() {
     assert_eq!(String::from_utf8(bytes(&file)).unwrap(), "steps:\n  - a\n");
     assert!(enforced.record.comments.is_empty(), "{:?}", enforced.record);
 }
+
+#[test]
+fn ac65_removing_a_toml_table_moves_the_comment_ending_its_header() {
+    let file = scratch("ac65").join("c.toml");
+    let tables = |declaration: Declaration, record: Record| {
+        target(
+            &file,
+            Format::Toml,
+            schema([("repos", Identity::Keyed("id".to_owned()))]),
+            declaration,
+            record,
+        )
+    };
+    let declared = || {
+        enforce([
+            ("t", map([("k", Value::Integer(1))])),
+            ("repos", list([map([("id", text("a"))])])),
+        ])
+    };
+    let first = applied(tables(declared(), Record::default()));
+    let written = String::from_utf8(bytes(&file)).unwrap();
+    assert_eq!(written, "[t]\nk = 1\n\n[[repos]]\nid = \"a\"\n");
+    fs::write(
+        &file,
+        format!(
+            "x = 0\n{}",
+            written
+                .replace("[t]", "[t] # keep t")
+                .replace("[[repos]]", "[[repos]] # keep repos")
+        ),
+    )
+    .unwrap();
+    let removed = applied(tables(Declaration::default(), first.record));
+    assert_eq!(
+        removed.outcomes.values().collect::<Vec<_>>(),
+        [&Outcome::Removed, &Outcome::Removed]
+    );
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "x = 0\n# keep t\n\n# keep repos\n"
+    );
+}
