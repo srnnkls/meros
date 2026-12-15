@@ -45,7 +45,8 @@ pub(crate) fn encodable(value: &Value) -> bool {
     encode(value).is_some()
 }
 
-/// A YAML node in document order, each scalar with the YAML text it is written as.
+/// A YAML node in document order, each scalar with the YAML text it is written as: a read
+/// scalar's source text where that stays on one line or is a block scalar's, else its rendering.
 enum Node {
     Map(Vec<(Key, Entry)>),
     List(Vec<Entry>),
@@ -273,12 +274,26 @@ impl<'input> Reader<'input> {
         match event {
             Event::Scalar(text, style, anchor, tag) => {
                 bare(anchor, tag.as_deref())?;
-                self.cover(span, style);
+                let end = self.cover(span, style);
+                let source: String = self
+                    .text
+                    .chars()
+                    .skip(span.start.index())
+                    .take(end - span.start.index())
+                    .collect();
+                let kept = match style {
+                    ScalarStyle::Literal | ScalarStyle::Folded => block_text(&source, &text),
+                    _ => (!source.contains('\n')).then_some(source),
+                };
                 let value = match style {
                     ScalarStyle::Plain => resolve(&text),
                     _ => Value::String(text.into_owned()),
                 };
-                encode(&value).ok_or_else(|| syntax(format_args!("unwritable scalar {value:?}")))
+                match kept {
+                    Some(text) => Ok(Node::Scalar { value, text }),
+                    None => encode(&value)
+                        .ok_or_else(|| syntax(format_args!("unwritable scalar {value:?}"))),
+                }
             }
             Event::SequenceStart(anchor, tag) => {
                 bare(anchor, tag.as_deref())?;
@@ -334,9 +349,9 @@ impl<'input> Reader<'input> {
         }
     }
 
-    /// Records a scalar's content; a block scalar's header line and the rest of a quoted
-    /// scalar's last line may end in a comment.
-    fn cover(&mut self, span: Span, style: ScalarStyle) {
+    /// Records a scalar's content, where a block scalar's header line and the rest of a quoted
+    /// scalar's last line may end in a comment; the position where the scalar ends.
+    fn cover(&mut self, span: Span, style: ScalarStyle) -> usize {
         let mut start = span.start.index();
         let mut end = span.end.index();
         match style {
@@ -370,6 +385,7 @@ impl<'input> Reader<'input> {
             ScalarStyle::Plain => {}
         }
         self.scalars.push(start..end);
+        end
     }
 
     /// Each entry's comments: a comment alone on its line goes above the next entry, any
@@ -419,6 +435,47 @@ impl<'input> Reader<'input> {
         }
         comments
     }
+}
+
+/// A block scalar's header and its body lines without their indentation, which the writer
+/// indents to the scalar's new place; `None` when the header gives the indentation or the
+/// body would not read back as `content`.
+fn block_text(source: &str, content: &str) -> Option<String> {
+    let (header, body) = source.split_once('\n')?;
+    let header = header.split('#').next().unwrap_or_default().trim_end();
+    if header.contains(|char: char| char.is_ascii_digit()) {
+        return None;
+    }
+    let mut lines: Vec<&str> = body.split('\n').collect();
+    lines.pop();
+    if !header.contains('+') {
+        while lines.last().is_some_and(|line| line.trim().is_empty()) {
+            lines.pop();
+        }
+    }
+    let indentation = lines
+        .iter()
+        .find(|line| !line.trim().is_empty())
+        .map_or(0, |line| line.len() - line.trim_start_matches(' ').len());
+    let lines: Vec<&str> = lines
+        .iter()
+        .map(|line| {
+            let spaces = line.len() - line.trim_start_matches(' ').len();
+            &line[spaces.min(indentation)..]
+        })
+        .collect();
+    let text = format!("{header}\n{}", lines.join("\n"));
+    let mut written = String::from("k: ");
+    scalar(&mut written, &text, &Comments::default(), 2);
+    let mut events = Parser::new_from_str(&written);
+    let read = std::iter::from_fn(|| events.next_event())
+        .filter_map(Result::ok)
+        .filter_map(|(event, _)| match event {
+            Event::Scalar(text, ..) => Some(text),
+            _ => None,
+        })
+        .nth(1)?;
+    (read == content).then_some(text)
 }
 
 /// Refuses a node carrying an anchor or a tag.
@@ -576,9 +633,7 @@ fn document(out: &mut String, root: &Entry) {
         lines(out, &root.comments.trailing, 0);
         block(out, &root.node, 0);
     } else {
-        out.push_str(inline(&root.node));
-        trail(out, &root.comments);
-        out.push('\n');
+        scalar(out, inline(&root.node), &root.comments, 2);
     }
     lines(out, &root.comments.below, 0);
 }
@@ -587,6 +642,24 @@ fn lines(out: &mut String, comments: &[String], indent: usize) {
     for comment in comments {
         out.push_str(&" ".repeat(indent));
         out.push_str(comment);
+        out.push('\n');
+    }
+}
+
+/// Writes a scalar's text and the comments ending its line; a block scalar's body follows on
+/// the next lines at `indent`.
+fn scalar(out: &mut String, text: &str, comments: &Comments, indent: usize) {
+    let (header, body) = text
+        .split_once('\n')
+        .map_or((text, None), |(header, body)| (header, Some(body)));
+    out.push_str(header);
+    trail(out, comments);
+    out.push('\n');
+    for line in body.into_iter().flat_map(|body| body.split('\n')) {
+        if !line.is_empty() {
+            out.push_str(&" ".repeat(indent));
+            out.push_str(line);
+        }
         out.push('\n');
     }
 }
@@ -618,9 +691,7 @@ fn block(out: &mut String, node: &Node, indent: usize) {
                     block(out, &member.node, indent + 2);
                 } else {
                     out.push(' ');
-                    out.push_str(inline(&member.node));
-                    trail(out, &member.comments);
-                    out.push('\n');
+                    scalar(out, inline(&member.node), &member.comments, indent + 2);
                 }
                 lines(out, &member.comments.below, indent);
             }
@@ -644,9 +715,7 @@ fn block(out: &mut String, node: &Node, indent: usize) {
                     }
                 } else {
                     out.push(' ');
-                    out.push_str(inline(&element.node));
-                    trail(out, &element.comments);
-                    out.push('\n');
+                    scalar(out, inline(&element.node), &element.comments, indent + 2);
                 }
                 lines(out, &element.comments.below, indent);
             }
@@ -709,6 +778,7 @@ fn replace(entry: &mut Entry, node: Node) {
     entry.node = match (old, node) {
         (Node::Map(old), Node::Map(new)) => Node::Map(members(old, new, below)),
         (Node::List(old), Node::List(new)) => Node::List(elements(old, new, below)),
+        (old @ Node::Scalar { .. }, new) if same(&old, &new) => old,
         (old, new) => {
             below.extend(inner(old));
             new
@@ -1331,7 +1401,7 @@ hollow:
                     },
                 ],
             ),
-            "404: x\n0x1A: \"y\"\n~: z\ntrue: w\nresponses:\n  404: missing\n  \"500\": failed\n",
+            "404: x\n0x1A: y\n~: z\ntrue: w\nresponses:\n  404: missing\n  \"500\": failed\n",
         );
     }
 
@@ -1342,14 +1412,14 @@ hollow:
             value: text("new"),
         }];
         for (source, expected) in [
-            ("b: \"q\" # y\n", "b: q # y\nzz: new\n"),
-            ("b: 'q' # y\n", "b: q # y\nzz: new\n"),
-            ("l:\n  - \"q\" # y\n", "l:\n  - q # y\nzz: new\n"),
+            ("b: \"q\" # y\n", "b: \"q\" # y\nzz: new\n"),
+            ("b: 'q' # y\n", "b: 'q' # y\nzz: new\n"),
+            ("l:\n  - \"q\" # y\n", "l:\n  - \"q\" # y\nzz: new\n"),
             (
                 "b: \"a # \\\" b\" # y\n",
                 "b: \"a # \\\" b\" # y\nzz: new\n",
             ),
-            ("b: 'it''s # x' # y\n", "b: \"it's # x\" # y\nzz: new\n"),
+            ("b: 'it''s # x' # y\n", "b: 'it''s # x' # y\nzz: new\n"),
         ] {
             assert_eq!(edited(source, &created), expected, "{source:?}");
         }
@@ -1495,5 +1565,49 @@ hollow:
                 "{source:?}",
             );
         }
+    }
+
+    #[test]
+    fn edit_keeps_the_source_text_of_untouched_scalars() {
+        let created = [Edit::Create {
+            at: at(&["zz"]),
+            value: text("new"),
+        }];
+        for (source, expected) in [
+            ("on: yes\nn: 1_000\n", "on: yes\nn: 1_000\nzz: new\n"),
+            (
+                "l: [\"a\", 'b', 0x1F]\n",
+                "l:\n  - \"a\"\n  - 'b'\n  - 0x1F\nzz: new\n",
+            ),
+            ("s: \"one\n  two\"\n", "s: \"one two\"\nzz: new\n"),
+            (
+                "steps:\n- run: | # build\n    make\n      all\n\n    done\n- run: >-\n    a\n    b\n",
+                "steps:\n  - run: | # build\n      make\n        all\n\n      done\n  - run: >-\n      a\n      b\nzz: new\n",
+            ),
+            ("k: |+\n  x\n\nl: 1\n", "k: |+\n  x\n\nl: 1\nzz: new\n"),
+            ("k: |2\n    x\n", "k: \"  x\\n\"\nzz: new\n"),
+        ] {
+            let written = edited(source, &created);
+            assert_eq!(written, expected, "{source:?}");
+            let mut held = parsed(source);
+            if let Value::Map(members) = &mut held {
+                members.insert("zz".to_owned(), text("new"));
+            }
+            assert_eq!(parsed(&written), held, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn edit_keeps_the_source_text_of_equal_scalars_in_a_replaced_value() {
+        assert_eq!(
+            edited(
+                "m:\n  a: 'x'\n  b: |\n    text\n",
+                &[Edit::Replace {
+                    at: at(&["m"]),
+                    value: map([("a", text("x")), ("b", text("text\n")), ("c", text("new"))]),
+                }],
+            ),
+            "m:\n  a: 'x'\n  b: |\n    text\n  c: new\n",
+        );
     }
 }
