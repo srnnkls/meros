@@ -205,7 +205,7 @@ mod tests {
     use crate::format::Format;
     use crate::fs::{Fs, Real};
     use crate::path::Path;
-    use crate::plan::{Force, Outcome, Plan, plan};
+    use crate::plan::{Force, Outcome, Plan, Verification, plan};
     use crate::record::{Entry, Record};
     use crate::schema::Schema;
     use crate::unit::{Policy, UnitKey};
@@ -257,6 +257,23 @@ mod tests {
 
     fn planned(targets: Vec<Target>) -> Plan {
         plan(&read(targets).unwrap(), &Force::Off).unwrap()
+    }
+
+    #[test]
+    fn apply_refuses_a_forced_plan_whose_verification_failed() {
+        let file = scratch("unverified").join("a.toml");
+        fs::write(&file, "k = \"user\"\n").unwrap();
+        let force = Force::Within([(file.clone(), vec![Path::parse("k").unwrap()])].into());
+        let targets = vec![target(file.clone(), &[("k", "new")], Record::default())];
+        let mut forced = plan(&read(targets).unwrap(), &force).unwrap();
+        assert_eq!(forced.conflicts().count(), 0);
+        forced.targets[0].verification = Verification::Failed;
+
+        let Err(ApplyError::Unverified { file: failed }) = apply(forced) else {
+            panic!("a failed verification stops the apply");
+        };
+        assert_eq!(failed, file);
+        assert_eq!(fs::read(&file).unwrap(), b"k = \"user\"\n");
     }
 
     #[test]

@@ -205,7 +205,8 @@ fn plan_target(read: &TargetSnapshot, force: &Force) -> Result<TargetPlan, PlanE
     };
 
     let units = derive(&target.schema, &target.declaration, document, target.format);
-    let mut planner = Planner::new(document, target.format, force, recorded);
+    let forcing = Forcing::of(force, &target.file);
+    let mut planner = Planner::new(document, target.format, forcing, recorded);
     for unit in &units {
         let entry = recorded.entries.get(&unit.key).copied();
         planner.unit(unit, entry);
@@ -391,12 +392,48 @@ struct Decision {
 }
 
 /// Fails when `force` selects a file no target in `snapshot` names.
-#[expect(unused_variables, reason = "implemented by PF-006")]
 fn known_force_targets(snapshot: &Snapshot, force: &Force) -> Result<(), PlanError> {
-    match force {
-        Force::Off | Force::On => Ok(()),
-        #[expect(clippy::todo, reason = "implemented by PF-006")]
-        Force::Within(_) => todo!(),
+    let Force::Within(files) = force else {
+        return Ok(());
+    };
+    let unknown = files.keys().find(|file| {
+        snapshot
+            .targets
+            .iter()
+            .all(|read| read.target.file != **file)
+    });
+    match unknown {
+        Some(file) => Err(PlanError::UnknownForceTarget { file: file.clone() }),
+        None => Ok(()),
+    }
+}
+
+/// The value conflicts one target's plan forces.
+#[derive(Clone, Copy)]
+enum Forcing<'a> {
+    None,
+    All,
+    /// Those of units under one of these prefixes.
+    Within(&'a [Path]),
+}
+
+impl<'a> Forcing<'a> {
+    fn of(force: &'a Force, file: &std::path::Path) -> Self {
+        match force {
+            Force::Off => Self::None,
+            Force::On => Self::All,
+            Force::Within(files) => files
+                .get(file)
+                .map_or(Self::None, |prefixes| Self::Within(prefixes)),
+        }
+    }
+
+    fn forces(self, key: &UnitKey) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Within(prefixes) => prefixes.iter().any(|prefix| key.starts_with(prefix)),
+        }
     }
 }
 
@@ -408,7 +445,7 @@ struct Decide<'a> {
     /// Whether the value in the unit's place is one the tool wrote when the unit had another
     /// shape: a container of its recorded units, or a scalar it recorded above the unit.
     reshaped: bool,
-    force: &'a Force,
+    force: Forcing<'a>,
     format: Format,
 }
 
@@ -542,11 +579,10 @@ impl Decide<'_> {
     }
 
     fn value_conflict(&self, cause: ValueCause, write: Write, written: Option<Entry>) -> Decision {
-        match self.force {
-            Force::On => decision(Outcome::Forced(cause), written, Some(write)),
-            Force::Off => self.conflict(Cause::Value(cause)),
-            #[expect(clippy::todo, reason = "implemented by PF-006")]
-            Force::Within(_) => todo!(),
+        if self.force.forces(&self.unit.key) {
+            decision(Outcome::Forced(cause), written, Some(write))
+        } else {
+            self.conflict(Cause::Value(cause))
         }
     }
 }
@@ -579,7 +615,7 @@ struct NewElement {
 struct Planner<'a> {
     document: &'a Document,
     format: Format,
-    force: &'a Force,
+    force: Forcing<'a>,
     recorded: &'a BTreeMap<UnitKey, Entry>,
     outcomes: BTreeMap<UnitKey, Outcome>,
     entries: BTreeMap<UnitKey, Entry>,
@@ -600,7 +636,12 @@ struct Planner<'a> {
 }
 
 impl<'a> Planner<'a> {
-    fn new(document: &'a Document, format: Format, force: &'a Force, recorded: &'a Record) -> Self {
+    fn new(
+        document: &'a Document,
+        format: Format,
+        force: Forcing<'a>,
+        recorded: &'a Record,
+    ) -> Self {
         Self {
             document,
             format,
