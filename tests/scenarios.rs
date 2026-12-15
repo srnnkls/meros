@@ -2575,3 +2575,21 @@ fn ac66_a_user_comment_that_moves_with_its_element_stays_theirs() {
     );
     assert!(inserted.record.comments.is_empty(), "{:?}", inserted.record);
 }
+
+#[test]
+fn ac67_a_large_yaml_file_reads_in_linear_time() {
+    let file = scratch("ac67").join("big.yml");
+    let mut text = String::from("items:\n");
+    for index in 0..25_000 {
+        let _ = writeln!(
+            text,
+            "  - name: 'größe {index}' # ünïcode\n    run: |\n      step {index}"
+        );
+    }
+    fs::write(&file, &text).unwrap();
+    let started = std::time::Instant::now();
+    meros::read(vec![yaml(&file, Declaration::default(), Record::default())]).unwrap();
+    let elapsed = started.elapsed();
+    println!("{} bytes in {elapsed:?}", text.len());
+    assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+}
