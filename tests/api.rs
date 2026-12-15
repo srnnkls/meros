@@ -82,7 +82,7 @@ fn boundary_functions_have_the_contract_signatures() {
 
     let _: fn(&str) -> Result<Path, PathError> = Path::parse;
     let _: fn(Vec<Target>) -> Result<Snapshot, ReadError> = meros::read;
-    let _: fn(&Snapshot, Force) -> Result<Plan, PlanError> = meros::plan;
+    let _: fn(&Snapshot, &Force) -> Result<Plan, PlanError> = meros::plan;
     let _: fn(Plan) -> Result<Applied, ApplyError> = meros::apply;
 
     boundary_error::<PathError>();

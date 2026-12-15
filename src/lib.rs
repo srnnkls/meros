@@ -22,10 +22,10 @@ pub use apply::{Applied, AppliedTarget, apply};
 pub use comment::{Comment, Slot, Within};
 pub use error::{
     AdoptError, ApplyError, DeclarationError, FormatError, PathError, PlanError, ReadError,
-    SchemaError, YamlFeature,
+    SchemaError, UnitKeyError, YamlFeature,
 };
 pub use format::Format;
-pub use path::Path;
+pub use path::{Literal, Path, Segment};
 pub use plan::{Cause, Conflict, Force, Notice, Outcome, Plan, TargetPlan, ValueCause, plan};
 pub use read::{read, read_bytes};
 pub use record::{Entry, Record, Scheme};

@@ -153,7 +153,7 @@ fn sync(
         record,
     };
 
-    let plan = meros::plan(&meros::read(vec![target])?, Force::Off)?;
+    let plan = meros::plan(&meros::read(vec![target])?, &Force::Off)?;
     if let Some(conflict) = plan.conflicts().next() {
         return Err(format!("{} conflicts: {:?}", conflict.unit.as_str(), conflict.cause).into());
     }

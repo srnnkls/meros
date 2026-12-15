@@ -110,7 +110,7 @@ fn yaml(file: &std::path::Path, declaration: Declaration, record: Record) -> Tar
     target(file, Format::Yaml, Schema::default(), declaration, record)
 }
 
-fn planned(targets: Vec<Target>, force: Force) -> Plan {
+fn planned(targets: Vec<Target>, force: &Force) -> Plan {
     meros::plan(&meros::read(targets).unwrap(), force).unwrap()
 }
 
@@ -120,7 +120,7 @@ fn outcomes(plan: &Plan) -> BTreeMap<UnitKey, Outcome> {
 
 #[track_caller]
 fn applied(target: Target) -> AppliedTarget {
-    meros::apply(planned(vec![target], Force::Off))
+    meros::apply(planned(vec![target], &Force::Off))
         .unwrap()
         .targets
         .remove(0)
@@ -141,7 +141,7 @@ fn ac1_equal_user_value_stays_unrecorded_and_survives_undeclaring() {
             enforce([("name", text("x"))]),
             Record::default(),
         )],
-        Force::Off,
+        &Force::Off,
     );
     assert_eq!(plan.documents().count(), 0, "nothing is written");
     let first = meros::apply(plan).unwrap().targets.remove(0);
@@ -161,7 +161,7 @@ fn ac2_owned_value_deleted_by_user_conflicts_and_writes_nothing() {
 
     let plan = planned(
         vec![toml(&file, enforce([("name", text("x"))]), owned)],
-        Force::Off,
+        &Force::Off,
     );
     assert_eq!(
         plan.conflicts().cloned().collect::<Vec<_>>(),
@@ -183,7 +183,10 @@ fn ac3_undeclared_owned_value_edited_by_user_is_released_untouched() {
     fs::write(&file, "name = \"y\"\n").unwrap();
     let owned = record(&json!({ "name": { "owned": hash("\"x\"") } }));
 
-    let plan = planned(vec![toml(&file, Declaration::default(), owned)], Force::Off);
+    let plan = planned(
+        vec![toml(&file, Declaration::default(), owned)],
+        &Force::Off,
+    );
     assert_eq!(plan.documents().count(), 0);
     let result = meros::apply(plan).unwrap().targets.remove(0);
     assert_eq!(result.outcomes.get(&key("name")), Some(&Outcome::Released));
@@ -216,7 +219,7 @@ fn ac4_set_element_edited_by_user_conflicts_instead_of_being_re_added() {
             declaration(),
             created.record,
         )],
-        Force::Off,
+        &Force::Off,
     );
     assert_eq!(
         plan.conflicts().cloned().collect::<Vec<_>>(),
@@ -251,7 +254,7 @@ fn ac5_duplicated_set_element_with_one_recorded_keeps_both_when_undeclared() {
             Declaration::default(),
             created.record,
         )],
-        Force::Off,
+        &Force::Off,
     );
     assert_eq!(plan.documents().count(), 0, "neither copy is removed");
     assert_ne!(
@@ -280,7 +283,7 @@ fn ac6_json_number_rewritten_from_float_to_integer_stays_mine() {
     assert_eq!(serialized(&created.record)["entries"]["n"], entry);
     fs::write(&file, "{ \"n\": 1 }\n").unwrap();
 
-    let plan = planned(vec![json(created.record)], Force::Off);
+    let plan = planned(vec![json(created.record)], &Force::Off);
     assert_eq!(plan.documents().count(), 0);
     let result = meros::apply(plan).unwrap().targets.remove(0);
     assert_eq!(result.outcomes.get(&key("n")), Some(&Outcome::Unchanged));
@@ -329,7 +332,7 @@ fn ac8_entry_of_a_path_switched_from_atomic_to_set_is_released() {
             declaration(),
             atomic.record,
         )],
-        Force::Off,
+        &Force::Off,
     );
     assert_eq!(plan.documents().count(), 0);
     let result = meros::apply(plan).unwrap().targets.remove(0);
@@ -354,7 +357,7 @@ fn ac9_conflict_in_one_target_leaves_both_targets_byte_identical() {
                 Record::default(),
             ),
         ],
-        Force::Off,
+        &Force::Off,
     );
     assert!(matches!(
         meros::apply(plan),
@@ -370,7 +373,7 @@ fn ac10_target_changed_between_plan_and_write_is_refused() {
     fs::write(&file, "x = 1\n").unwrap();
     let plan = planned(
         vec![toml(&file, enforce([("y", text("v"))]), Record::default())],
-        Force::Off,
+        &Force::Off,
     );
     fs::write(&file, "x = 2\n").unwrap();
 
@@ -394,7 +397,7 @@ fn ac11_create_only_unit_deleted_after_seeding_stays_absent() {
     fs::write(&file, "other = 1\n").unwrap();
 
     for _ in 0..3 {
-        let plan = planned(vec![toml(&file, seed(), record)], Force::Off);
+        let plan = planned(vec![toml(&file, seed(), record)], &Force::Off);
         assert_eq!(plan.documents().count(), 0, "the seed is not re-created");
         assert_eq!(plan.conflicts().count(), 0);
         let result = meros::apply(plan).unwrap().targets.remove(0);
@@ -473,7 +476,7 @@ fn ac14_forced_conflict_writes_the_declared_value_naming_the_cause() {
             enforce([("x", text("mine"))]),
             Record::default(),
         )],
-        Force::On,
+        &Force::On,
     );
     assert_eq!(plan.conflicts().count(), 0);
     let result = meros::apply(plan).unwrap().targets.remove(0);
@@ -565,7 +568,7 @@ fn ac18_declared_key_under_a_scalar_parent_conflicts_even_under_force() {
             enforce([("a.b", text("v"))]),
             Record::default(),
         )],
-        Force::On,
+        &Force::On,
     );
     assert_eq!(
         plan.conflicts().cloned().collect::<Vec<_>>(),
@@ -604,9 +607,9 @@ fn ac19_planning_the_same_inputs_twice_is_byte_identical() {
         )
     };
     let snapshot = meros::read(vec![inputs()]).unwrap();
-    let first = meros::plan(&snapshot, Force::Off).unwrap();
-    let second = meros::plan(&snapshot, Force::Off).unwrap();
-    let reread = meros::plan(&meros::read(vec![inputs()]).unwrap(), Force::Off).unwrap();
+    let first = meros::plan(&snapshot, &Force::Off).unwrap();
+    let second = meros::plan(&snapshot, &Force::Off).unwrap();
+    let reread = meros::plan(&meros::read(vec![inputs()]).unwrap(), &Force::Off).unwrap();
 
     let documents = |plan: &Plan| -> Vec<Vec<u8>> {
         plan.documents().map(|(_, bytes)| bytes.to_vec()).collect()
@@ -719,7 +722,7 @@ fn ac22_second_target_changed_after_reading_stops_the_apply_before_any_write() {
             toml(&first, enforce([("y", text("v"))]), Record::default()),
             toml(&second, enforce([("y", text("v"))]), Record::default()),
         ],
-        Force::Off,
+        &Force::Off,
     );
     fs::write(&second, "x = 2\n").unwrap();
 
@@ -786,7 +789,7 @@ fn ac25_declared_unit_holding_a_foreign_value_lists_a_foreign_edit_conflict() {
             enforce([("x", text("mine"))]),
             Record::default(),
         )],
-        Force::Off,
+        &Force::Off,
     );
     let conflict = Conflict {
         unit: key("x"),
@@ -810,7 +813,10 @@ fn ac26_release_only_target_writes_nothing_and_drops_the_entry() {
     fs::write(&file, "other = 1\n").unwrap();
     let owned = record(&json!({ "gone": { "owned": hash("\"g\"") } }));
 
-    let plan = planned(vec![toml(&file, Declaration::default(), owned)], Force::Off);
+    let plan = planned(
+        vec![toml(&file, Declaration::default(), owned)],
+        &Force::Off,
+    );
     assert_eq!(plan.documents().count(), 0);
     let result = meros::apply(plan).unwrap().targets.remove(0);
     assert_eq!(
@@ -965,7 +971,7 @@ fn ac30_refined_keyed_element_writes_rev_as_its_own_unit_that_conflicts_when_edi
             declaration(),
             created.record,
         )],
-        Force::Off,
+        &Force::Off,
     );
     assert_eq!(
         plan.conflicts().cloned().collect::<Vec<_>>(),
@@ -983,7 +989,7 @@ fn ac31_target_created_by_another_writer_after_read_stops_the_apply() {
     let file = scratch("ac31").join("a.toml");
     let plan = planned(
         vec![toml(&file, enforce([("y", text("v"))]), Record::default())],
-        Force::Off,
+        &Force::Off,
     );
     fs::write(&file, "").unwrap();
 
@@ -1044,7 +1050,7 @@ fn ac33_owned_yaml_compound_value_holding_a_comment_conflicts_on_removal_instead
 
     let plan = planned(
         vec![yaml(&file, Declaration::default(), created.record.clone())],
-        Force::Off,
+        &Force::Off,
     );
     assert_eq!(
         plan.conflicts().cloned().collect::<Vec<_>>(),
@@ -1205,7 +1211,7 @@ fn adopted_unit_is_mine_for_a_later_plan_until_the_user_edits_it() {
     );
 
     fs::write(&file, "[env]\nA = \"u\"\n").unwrap();
-    let plan = planned(vec![members(&file, declared(), adopted)], Force::Off);
+    let plan = planned(vec![members(&file, declared(), adopted)], &Force::Off);
     assert_eq!(
         plan.conflicts()
             .map(|conflict| conflict.unit.clone())
@@ -1239,7 +1245,7 @@ fn adopting_a_scalar_where_a_table_is_declared_lets_the_table_replace_it() {
         )
     };
 
-    let refused = planned(vec![declared(Record::default())], Force::Off);
+    let refused = planned(vec![declared(Record::default())], &Force::Off);
     assert_eq!(
         refused.conflicts().count(),
         3,
@@ -1536,7 +1542,7 @@ fn ac41_a_forced_empty_map_over_a_table_without_header_writes_the_header() {
             enforce([("profile", map([]))]),
             Record::default(),
         )],
-        Force::On,
+        &Force::On,
     );
     let result = meros::apply(plan).unwrap().targets.remove(0);
     assert_eq!(
@@ -1667,7 +1673,7 @@ fn ac44_a_shape_change_conflicts_once_someone_else_edited_the_value() {
             joined(),
             first.record,
         )],
-        Force::Off,
+        &Force::Off,
     );
     assert_eq!(outcomes(&plan).get(&key("run")), Some(&foreign));
 
@@ -1685,7 +1691,7 @@ fn ac44_a_shape_change_conflicts_once_someone_else_edited_the_value() {
     );
     let plan = planned(
         vec![target(&file, Format::Toml, set(), listed(), scalar.record)],
-        Force::Off,
+        &Force::Off,
     );
     assert_eq!(
         outcomes(&plan).get(&key("run[=\"build\"]")),
@@ -1796,7 +1802,7 @@ fn ac46_the_tool_owns_the_comments_it_writes_beside_its_values() {
         first.record
     );
 
-    let again = planned(vec![with(steps("aaa", "v1"), &first.record)], Force::Off);
+    let again = planned(vec![with(steps("aaa", "v1"), &first.record)], &Force::Off);
     assert_eq!(again.documents().count(), 0, "held comments write nothing");
 
     let bumped = applied(with(steps("bbb", "v2"), &first.record));
@@ -1861,7 +1867,7 @@ fn ac47_a_comment_someone_took_out_or_wrote_stays_theirs() {
     drop(third);
 
     fs::write(&file, "steps:\n  - build\n  - test # slow\n").unwrap();
-    let plan = planned(vec![declared(Record::default())], Force::Off);
+    let plan = planned(vec![declared(Record::default())], &Force::Off);
     assert_eq!(
         plan.documents().count(),
         0,
@@ -1992,7 +1998,7 @@ fn ac49_toml_values_get_their_comments_and_keep_the_project_s() {
 
     let retract = || toml(&file, Declaration::default(), second.record.clone());
     assert_eq!(
-        planned(vec![retract()], Force::Off)
+        planned(vec![retract()], &Force::Off)
             .conflicts()
             .cloned()
             .collect::<Vec<_>>(),
@@ -2101,7 +2107,7 @@ fn ac52_adopting_takes_over_the_declared_comments_above_a_value() {
     );
     let plan = planned(
         vec![checkout(&file, "bbb", "checkout", "v2", changed.record)],
-        Force::Off,
+        &Force::Off,
     );
     assert_eq!(plan.documents().count(), 0, "it converges");
 }
@@ -2131,7 +2137,7 @@ fn ac53_adopting_leaves_a_comment_above_that_differs_from_the_declared_one() {
     );
     let plan = planned(
         vec![checkout(&file, "bbb", "checkout", "v2", changed.record)],
-        Force::Off,
+        &Force::Off,
     );
     assert_eq!(plan.documents().count(), 0);
 }
@@ -2199,7 +2205,7 @@ fn ac55_forcing_a_foreign_value_keeps_the_comment_it_holds() {
     fs::write(&file, "a = \"user\" # why\n").unwrap();
     let plan = planned(
         vec![declared(&[(&[], Slot::Trailing, "why")], Record::default())],
-        Force::On,
+        &Force::On,
     );
     assert_eq!(
         outcomes(&plan),
@@ -2252,7 +2258,7 @@ fn ac57_removing_an_owned_toml_value_moves_the_comment_ending_its_line() {
     fs::write(&file, "a = \"x\" # keep me, says the user\nb = 1\n").unwrap();
     let plan = planned(
         vec![toml(&file, Declaration::default(), first.record)],
-        Force::Off,
+        &Force::Off,
     );
     assert_eq!(
         outcomes(&plan),
@@ -2278,7 +2284,7 @@ fn ac58_replacing_an_array_of_tables_by_an_empty_list_moves_its_comments() {
     let held = list([map([("name", text("a"))]), map([("name", text("b"))])]);
     let snapshot = meros::read(vec![declared(held, Record::default())]).unwrap();
     let adopted = meros::adopt(&snapshot, &file, |_, _| Some(Policy::Enforce)).unwrap();
-    let plan = planned(vec![declared(list([]), adopted)], Force::Off);
+    let plan = planned(vec![declared(list([]), adopted)], &Force::Off);
     assert_eq!(outcomes(&plan)[&key("servers")], Outcome::Replaced);
     meros::apply(plan).unwrap();
     assert_eq!(
@@ -2326,7 +2332,7 @@ fn ac60_a_comment_that_cannot_be_placed_writes_nothing_on_the_next_run() {
         String::from_utf8(bytes(&file)).unwrap(),
         "run = [\"a\", \"b\"]\n"
     );
-    let again = planned(vec![declared(first.record)], Force::Off);
+    let again = planned(vec![declared(first.record)], &Force::Off);
     assert_eq!(again.documents().count(), 0);
 }
 
@@ -2365,7 +2371,10 @@ fn ac61_comments_land_on_the_first_run_of_a_shape_change_or_a_nested_create() {
         String::from_utf8(bytes(&file)).unwrap(),
         "run:\n  - build\n  - check # slow\n"
     );
-    let again = planned(vec![declared(set(), listed(), reshaped.record)], Force::Off);
+    let again = planned(
+        vec![declared(set(), listed(), reshaped.record)],
+        &Force::Off,
+    );
     assert_eq!(again.documents().count(), 0);
 
     let file = dir.join("hooks.yml");
@@ -2398,7 +2407,7 @@ fn ac61_comments_land_on_the_first_run_of_a_shape_change_or_a_nested_create() {
         String::from_utf8(bytes(&file)).unwrap(),
         "repos:\n  - args:\n      - \"--fix\" # autofix\n    id: ruff\n"
     );
-    let again = planned(vec![repos(created.record)], Force::Off);
+    let again = planned(vec![repos(created.record)], &Force::Off);
     assert_eq!(again.documents().count(), 0);
 }
 
@@ -2457,7 +2466,7 @@ fn ac63_a_toml_value_reshaped_into_an_inline_table_takes_no_comments() {
         let reshaped = applied(declared(first.record));
         let written = String::from_utf8(bytes(&file)).unwrap();
         assert_eq!(written, "tool = { a = 1, b = 2 }\n", "{slot:?}");
-        let again = planned(vec![declared(reshaped.record)], Force::Off);
+        let again = planned(vec![declared(reshaped.record)], &Force::Off);
         assert_eq!(again.documents().count(), 0, "{slot:?}");
     }
 }
@@ -2481,7 +2490,7 @@ fn ac64_a_seeded_value_switched_to_enforce_has_its_comments_planned() {
     assert_eq!(String::from_utf8(bytes(&file)).unwrap(), "a = \"y\" # v2\n");
     let again = planned(
         vec![declared("y", Policy::Enforce, "v2", enforced.record)],
-        Force::Off,
+        &Force::Off,
     );
     assert_eq!(again.documents().count(), 0);
 
@@ -2719,7 +2728,7 @@ fn ac70_a_user_comment_a_removal_moves_into_a_declared_slot_stays_theirs() {
             "{format:?}: {:?}",
             second.record
         );
-        let again = planned(vec![declared(x(), second.record)], Force::Off);
+        let again = planned(vec![declared(x(), second.record)], &Force::Off);
         assert_eq!(again.documents().count(), 0, "{format:?}");
     }
 }

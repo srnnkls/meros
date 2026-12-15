@@ -64,7 +64,7 @@ fn a_plan_of_bytes_applies_one_sides_unit_to_the_others_file() {
         Some(THEIRS.to_vec()),
     )])
     .unwrap();
-    let plan = meros::plan(&snapshot, Force::Off).unwrap();
+    let plan = meros::plan(&snapshot, &Force::Off).unwrap();
     assert_eq!(plan.conflicts().count(), 0);
     assert!(plan.targets().all(meros::TargetPlan::verified));
     let (_, written) = plan.documents().next().expect("a new document");
@@ -96,6 +96,6 @@ fn a_recorded_unit_the_other_side_changed_conflicts() {
     );
     let theirs = b"[deps]\nserde = \"1.1\"\n".to_vec();
     let snapshot = meros::read_bytes(vec![(target(declaration, record), Some(theirs))]).unwrap();
-    let plan = meros::plan(&snapshot, Force::Off).unwrap();
+    let plan = meros::plan(&snapshot, &Force::Off).unwrap();
     assert_eq!(plan.conflicts().count(), 1);
 }

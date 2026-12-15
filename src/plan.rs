@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use crate::comment::{Comment, Slot, Within};
 use crate::error::PlanError;
@@ -11,13 +12,17 @@ use crate::value::{Value, canonical_hash, canonical_json};
 use crate::{FileState, Snapshot, TargetSnapshot};
 
 /// Whether planning overrides value conflicts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Force {
     /// Value conflicts stay conflicts.
     #[default]
     Off,
     /// Value conflicts are written and reported as `Outcome::Forced`.
     On,
+    /// Value conflicts of units under one of the prefixes listed for their target's file,
+    /// compared as `PathBuf`s with `Target::file`, are written; the rest stay conflicts.
+    Within(BTreeMap<PathBuf, Vec<Path>>),
 }
 
 /// A conflict cause that force overrides.
@@ -166,8 +171,10 @@ impl TargetPlan {
 ///
 /// # Errors
 ///
-/// Fails when an adapter cannot produce a target's new document.
-pub fn plan(snapshot: &Snapshot, force: Force) -> Result<Plan, PlanError> {
+/// Fails when `force` selects a file no target names, or an adapter cannot produce a
+/// target's new document.
+pub fn plan(snapshot: &Snapshot, force: &Force) -> Result<Plan, PlanError> {
+    known_force_targets(snapshot, force)?;
     let targets = snapshot
         .targets
         .iter()
@@ -176,7 +183,7 @@ pub fn plan(snapshot: &Snapshot, force: Force) -> Result<Plan, PlanError> {
     Ok(Plan { targets })
 }
 
-fn plan_target(read: &TargetSnapshot, force: Force) -> Result<TargetPlan, PlanError> {
+fn plan_target(read: &TargetSnapshot, force: &Force) -> Result<TargetPlan, PlanError> {
     let target = &read.target;
     let absent = Document {
         value: Value::Map(BTreeMap::new()),
@@ -312,7 +319,7 @@ fn hops(key: &UnitKey) -> Option<Vec<Hop>> {
         .map(|segment| match segment {
             Segment::Key(key) => Some(Hop::Key(key)),
             Segment::Select { field, literal } => Some(Hop::Select { field, literal }),
-            Segment::Any => None,
+            Segment::Any | Segment::Element(_) => None,
         })
         .chain(element.map(Some))
         .collect()
@@ -415,6 +422,16 @@ struct Decision {
     write: Option<Write>,
 }
 
+/// Fails when `force` selects a file no target in `snapshot` names.
+#[expect(unused_variables, reason = "implemented by PF-006")]
+fn known_force_targets(snapshot: &Snapshot, force: &Force) -> Result<(), PlanError> {
+    match force {
+        Force::Off | Force::On => Ok(()),
+        #[expect(clippy::todo, reason = "implemented by PF-006")]
+        Force::Within(_) => todo!(),
+    }
+}
+
 /// One unit's inputs to the decision table.
 struct Decide<'a> {
     unit: &'a Unit,
@@ -423,7 +440,7 @@ struct Decide<'a> {
     /// Whether the value in the unit's place is one the tool wrote when the unit had another
     /// shape: a container of its recorded units, or a scalar it recorded above the unit.
     reshaped: bool,
-    force: Force,
+    force: &'a Force,
     format: Format,
 }
 
@@ -560,6 +577,8 @@ impl Decide<'_> {
         match self.force {
             Force::On => decision(Outcome::Forced(cause), written, Some(write)),
             Force::Off => self.conflict(Cause::Value(cause)),
+            #[expect(clippy::todo, reason = "implemented by PF-006")]
+            Force::Within(_) => todo!(),
         }
     }
 }
@@ -592,7 +611,7 @@ struct NewElement {
 struct Planner<'a> {
     document: &'a Document,
     format: Format,
-    force: Force,
+    force: &'a Force,
     recorded: &'a BTreeMap<UnitKey, Entry>,
     outcomes: BTreeMap<UnitKey, Outcome>,
     entries: BTreeMap<UnitKey, Entry>,
@@ -613,7 +632,7 @@ struct Planner<'a> {
 }
 
 impl<'a> Planner<'a> {
-    fn new(document: &'a Document, format: Format, force: Force, recorded: &'a Record) -> Self {
+    fn new(document: &'a Document, format: Format, force: &'a Force, recorded: &'a Record) -> Self {
         Self {
             document,
             format,
@@ -1670,7 +1689,7 @@ repos = [{ id = "mypy", args = ["-v"] }]
             AS_READ,
         );
 
-        let planned = plan(&snapshot, Force::Off).unwrap();
+        let planned = plan(&snapshot, &Force::Off).unwrap();
 
         assert_eq!(
             outcomes(&planned),
@@ -1712,7 +1731,7 @@ repos = [{ id = "mypy", args = ["-v"] }]
         );
         assert_eq!(written(&planned), toml(AS_PLANNED),);
 
-        let again = plan(&snapshot, Force::Off).unwrap();
+        let again = plan(&snapshot, &Force::Off).unwrap();
         assert!(planned.documents().eq(again.documents()));
         assert_eq!(
             serde_json::to_string(&planned.targets[0].record).unwrap(),
@@ -1734,7 +1753,7 @@ repos = [{ id = "mypy", args = ["-v"] }]
         );
         let scalar_parent = conflict("a.b", Cause::ScalarParent);
 
-        let unforced = plan(&snapshot, Force::Off).unwrap();
+        let unforced = plan(&snapshot, &Force::Off).unwrap();
         assert_eq!(
             outcomes(&unforced),
             BTreeMap::from([
@@ -1756,7 +1775,7 @@ repos = [{ id = "mypy", args = ["-v"] }]
         listed.sort_unstable();
         assert_eq!(listed, ["a.b", "deleted", "foreign"]);
 
-        let forced = plan(&snapshot, Force::On).unwrap();
+        let forced = plan(&snapshot, &Force::On).unwrap();
         assert_eq!(
             outcomes(&forced),
             BTreeMap::from([
@@ -1802,7 +1821,7 @@ repos = [{ id = "mypy", args = ["-v"] }]
             "a = \"x\"\nb = \"old\"\n",
         );
 
-        let planned = plan(&snapshot, Force::Off).unwrap();
+        let planned = plan(&snapshot, &Force::Off).unwrap();
 
         assert_eq!(
             planned.targets().next().unwrap().notices(),
@@ -1828,7 +1847,7 @@ repos = [{ id = "mypy", args = ["-v"] }]
             "a = { b = 1 }\n",
         );
 
-        let planned = plan(&snapshot, Force::On).unwrap();
+        let planned = plan(&snapshot, &Force::On).unwrap();
 
         assert_eq!(
             outcomes(&planned),

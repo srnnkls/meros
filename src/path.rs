@@ -9,21 +9,34 @@ pub struct Path {
     pub(crate) segments: Vec<Segment>,
 }
 
+/// One step of a path or a unit key.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Segment {
+#[non_exhaustive]
+pub enum Segment {
+    /// A map key, unquoted.
     Key(String),
+    /// `[field=literal]`: the element of a keyed list whose `field` holds `literal`.
     Select {
+        /// The identity field.
         field: String,
+        /// The value the field holds.
         literal: Literal,
     },
-    /// `[]`: any element or member.
+    /// `[]`: any element or member, only in schema paths and prefixes.
     Any,
+    /// `[=<JSON>]`: a set element by its typed canonical JSON, only last in a unit key.
+    Element(String),
 }
 
+/// A selector's literal: a TOML string, integer or boolean.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Literal {
+#[non_exhaustive]
+pub enum Literal {
+    /// A string.
     String(String),
+    /// An integer.
     Integer(i64),
+    /// A boolean.
     Boolean(bool),
 }
 
@@ -47,6 +60,22 @@ impl Path {
                 Some(_) => return Err(parser.syntax(parser.at)),
             }
         }
+    }
+
+    /// The path's segments, in order.
+    #[must_use]
+    #[expect(clippy::todo, reason = "implemented by PF-004")]
+    pub fn segments(&self) -> &[Segment] {
+        todo!()
+    }
+
+    /// Whether `prefix` leads to this path: each of its segments equals the one at its
+    /// position here, and `[]` after the first matches any one segment.
+    #[must_use]
+    #[expect(clippy::todo, reason = "implemented by PF-004")]
+    #[expect(unused_variables, reason = "implemented by PF-004")]
+    pub fn starts_with(&self, prefix: &Path) -> bool {
+        todo!()
     }
 }
 
@@ -183,6 +212,10 @@ fn is_bare_key(c: char) -> bool {
 }
 
 impl fmt::Display for Path {
+    #[expect(
+        clippy::todo,
+        reason = "set element rendering is implemented by PF-004"
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (index, segment) in self.segments.iter().enumerate() {
             match segment {
@@ -203,6 +236,7 @@ impl fmt::Display for Path {
                     write!(f, "={literal}]")?;
                 }
                 Segment::Any => f.write_str("[]")?,
+                Segment::Element(_) => todo!(),
             }
         }
         Ok(())
