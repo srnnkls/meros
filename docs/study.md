@@ -84,7 +84,7 @@ phora distributes immutable, verified artifacts and never owns parts of files. m
 1. Per-path normalization for values an app rewrites into its own form.
 2. Leaf-by-leaf writes of owned compound values, so comments inside them survive.
 3. A lock shared by independent tools. Manager identity is not needed: two meros tools on one file conflict in both directions through their hashes (`docs/ssa-augeas-study.md`, decision 9).
-4. Per-path force, planned as force selected by path prefix (`docs/ssa-augeas-study.md`, decision 8).
+4. Closed: per-path force is `Force::Within`, force selected by path prefix per target file (`docs/ssa-augeas-study.md`, decision 8).
 5. Exchange-and-verify writes to close the compare-then-rename window.
 6. Identity by part of a string (pyproject `dependencies` by package name).
 7. A comment-preserving YAML adapter.
