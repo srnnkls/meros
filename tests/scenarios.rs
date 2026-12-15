@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 use meros::{
     AppliedTarget, ApplyError, Cause, Comment, Conflict, Datetime, Declaration, Declared, Entry,
-    Force, Format, FormatError, Identity, Outcome, Path, Plan, Policy, ReadError, Record, Schema,
-    Slot, Target, UnitKey, Value, ValueCause, Within, YamlFeature,
+    Force, Format, FormatError, Identity, Outcome, Path, Plan, PlanError, Policy, ReadError,
+    Record, Schema, Slot, Target, UnitKey, Value, ValueCause, Within, YamlFeature,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -2750,4 +2750,133 @@ fn ac71_removing_the_last_jsonc_member_keeps_a_comment_before_the_bracket() {
         String::from_utf8(bytes(&file)).unwrap(),
         "{\"b\": 2 /* why */}\n"
     );
+}
+
+fn within<const N: usize>(files: [(&std::path::Path, &[&str]); N]) -> Force {
+    Force::Within(
+        files
+            .into_iter()
+            .map(|(file, prefixes)| {
+                (
+                    file.to_path_buf(),
+                    prefixes.iter().map(|at| path(at)).collect(),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn value_conflict(at: &str) -> Outcome {
+    Outcome::Conflict(Conflict {
+        unit: key(at),
+        cause: Cause::Value(ValueCause::ForeignEdit),
+    })
+}
+
+#[test]
+fn ac72_force_within_a_prefix_leaves_a_conflict_outside_it_blocking_apply() {
+    let file = scratch("ac72").join("a.toml");
+    let before = "[tool]\na = \"theirs\"\n\n[other]\nb = \"theirs\"\n";
+    fs::write(&file, before).unwrap();
+
+    let plan = planned(
+        vec![toml(
+            &file,
+            enforce([("tool.a", text("mine")), ("other.b", text("mine"))]),
+            Record::default(),
+        )],
+        &within([(&file, &["tool"])]),
+    );
+    assert_eq!(
+        outcomes(&plan),
+        BTreeMap::from([
+            (key("other.b"), value_conflict("other.b")),
+            (key("tool.a"), Outcome::Forced(ValueCause::ForeignEdit)),
+        ])
+    );
+    assert!(matches!(
+        meros::apply(plan),
+        Err(ApplyError::Conflicted { count: 1 })
+    ));
+    assert_eq!(String::from_utf8(bytes(&file)).unwrap(), before);
+}
+
+#[test]
+fn ac73_force_within_one_file_leaves_the_same_path_in_another_file_conflicted() {
+    let dir = scratch("ac73");
+    let (first, second) = (dir.join("a.toml"), dir.join("b.toml"));
+    let targets = [&first, &second].map(|file| {
+        fs::write(file, "x = \"theirs\"\n").unwrap();
+        toml(file, enforce([("x", text("mine"))]), Record::default())
+    });
+
+    let plan = planned(targets.into(), &within([(&first, &["x"])]));
+    let outcomes: Vec<Option<&Outcome>> = plan
+        .targets()
+        .map(|target| target.outcomes().get(&key("x")))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            Some(&Outcome::Forced(ValueCause::ForeignEdit)),
+            Some(&value_conflict("x")),
+        ]
+    );
+}
+
+#[test]
+fn ac74_force_within_a_prefix_leaves_a_duplicate_inside_it_conflicted() {
+    let file = scratch("ac74").join("a.toml");
+    fs::write(&file, "tools = [\"a\", \"a\"]\n").unwrap();
+
+    let plan = planned(
+        vec![target(
+            &file,
+            Format::Toml,
+            schema([("tools", Identity::Set)]),
+            enforce([("tools", list([text("a")]))]),
+            Record::default(),
+        )],
+        &within([(&file, &["tools"])]),
+    );
+    assert_eq!(
+        outcomes(&plan).get(&key("tools[=\"a\"]")),
+        Some(&Outcome::Conflict(Conflict {
+            unit: key("tools[=\"a\"]"),
+            cause: Cause::Duplicate,
+        }))
+    );
+}
+
+#[test]
+fn ac75_force_within_a_file_no_target_names_fails_the_plan() {
+    let file = scratch("ac75").join("a.toml");
+    let snapshot =
+        meros::read(vec![toml(&file, Declaration::default(), Record::default())]).unwrap();
+
+    let error = meros::plan(
+        &snapshot,
+        &within([(std::path::Path::new("missing.toml"), &[])]),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, PlanError::UnknownForceTarget { file } if file == &PathBuf::from("missing.toml")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn ac76_force_within_plans_a_forced_units_comment_as_force_on_does() {
+    let file = scratch("ac76").join("a.toml");
+    fs::write(&file, "a = \"user\"\n").unwrap();
+    let declaration = || noted("a", text("x"), &[(&[], Slot::Trailing, "seed")]);
+    let written = |force: &Force| {
+        let plan = planned(vec![toml(&file, declaration(), Record::default())], force);
+        let documents: Vec<Vec<u8>> = plan.documents().map(|(_, bytes)| bytes.to_vec()).collect();
+        (outcomes(&plan), documents)
+    };
+
+    let forced = written(&within([(&file, &["a"])]));
+    assert_eq!(forced, written(&Force::On));
+    assert_eq!(forced.1, [b"a = \"x\" # seed\n".to_vec()]);
 }
