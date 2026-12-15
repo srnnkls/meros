@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0](https://github.com/srnnkls/meros/compare/v0.5.2...v0.6.0) - 2026-12-15
+
+### Features
+
+- [**breaking**] Force the value conflicts a caller's predicate selects
+- Force a target's value conflicts under the path prefixes listed for its file
+- [**breaking**] Read a unit key's segments and reject a non-canonical one
+- Read a path's segments and test it against a prefix
+- [**breaking**] Model path segments and force selected by path prefix
+
+### Documentation
+
+- Describe the unit key check as the form it tests
+- Document unit key segments, prefix tests and Force::Within
+
+
 ## [0.5.2](https://github.com/srnnkls/meros/compare/v0.5.1...v0.5.2) - 2026-12-15
 
 ### Bug Fixes
