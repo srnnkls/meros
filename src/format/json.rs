@@ -466,32 +466,59 @@ fn offset(node: &CstNode) -> usize {
 
 fn remove(root: &CstRootNode, at: &[Step]) -> Option<String> {
     let node = member(root, at)?;
-    if let Some(text) = remove_before_comment(root, &node) {
+    if let Some(text) = remove_keeping_comments(root, &node) {
         return Some(text);
     }
     node.remove();
     Some(root.to_string())
 }
 
-/// The text of `root` without `node`, its comma and the spaces after it, when a comment
-/// ends the line after that comma; `CstNode::remove` would delete that comment.
-fn remove_before_comment(root: &CstRootNode, node: &CstNode) -> Option<String> {
-    let comma = node.trailing_comma()?;
-    let line: Vec<CstNode> = comma
+/// The text of `root` without `node` and its comma when a comment shares its line, which
+/// `CstNode::remove` would delete: a comment before it stays, and so does one ending the line,
+/// where a last member gives up the previous member's comma instead of its own.
+fn remove_keeping_comments(root: &CstRootNode, node: &CstNode) -> Option<String> {
+    let before: Vec<CstNode> = node
+        .previous_siblings()
+        .take_while(|part| part.is_trivia() && !part.is_newline())
+        .collect();
+    let comma = node.trailing_comma();
+    let after: Vec<CstNode> = comma
+        .clone()
+        .map_or_else(|| node.clone(), CstNode::from)
         .next_siblings()
         .take_while(|part| !part.is_newline())
         .collect();
-    if !line.iter().all(CstNode::is_trivia) || !line.iter().any(CstNode::is_comment) {
+    let line_ends = after.iter().all(CstNode::is_trivia);
+    let commented_before = before.iter().any(CstNode::is_comment);
+    let commented_after = line_ends && after.iter().any(CstNode::is_comment);
+    if !(commented_before || commented_after) {
         return None;
     }
-    let spaces: usize = line
-        .iter()
-        .take_while(|part| part.is_whitespace())
-        .map(|part| part.to_string().len())
-        .sum();
-    let end = offset(&comma.into()) + 1 + spaces;
+    let spaces = |parts: &[CstNode]| -> usize {
+        parts
+            .iter()
+            .take_while(|part| part.is_whitespace())
+            .map(|part| part.to_string().len())
+            .sum()
+    };
+    let end = comma.as_ref().map_or_else(
+        || offset(node) + node.to_string().len(),
+        |comma| offset(&comma.clone().into()) + 1,
+    ) + spaces(&after);
+    let start = offset(node)
+        - if commented_before && line_ends {
+            spaces(&before)
+        } else {
+            0
+        };
     let mut text = root.to_string();
-    text.replace_range(offset(node)..end, "");
+    text.replace_range(start..end, "");
+    if comma.is_none()
+        && let Some(previous) = node.previous_siblings().find(|part| !part.is_trivia())
+        && previous.is_comma()
+    {
+        text.remove(offset(&previous));
+    }
     Some(text)
 }
 
@@ -990,5 +1017,34 @@ mod tests {
                 Err(FormatError::UnfitEdit),
             );
         }
+    }
+
+    #[test]
+    fn edit_removes_a_member_keeping_the_comments_on_its_line() {
+        let remove = |source: &str, keys: &[&str]| edited(source, &[Edit::Remove { at: at(keys) }]);
+        assert_eq!(
+            remove("{\n  \"a\": 1, // note\n  \"b\": 2\n}\n", &["a"]),
+            "{\n  // note\n  \"b\": 2\n}\n",
+        );
+        assert_eq!(
+            remove("{\n  \"b\": 2,\n  \"a\": 1 // note\n}\n", &["a"]),
+            "{\n  \"b\": 2\n  // note\n}\n",
+        );
+        assert_eq!(
+            remove("{\n  \"a\": 1 // note\n}\n", &["a"]),
+            "{\n  // note\n}\n",
+        );
+        assert_eq!(
+            remove("{\n  /* blk */ \"a\": 1,\n  \"b\": 2\n}\n", &["a"]),
+            "{\n  /* blk */\n  \"b\": 2\n}\n",
+        );
+        assert_eq!(
+            remove("{\n  \"b\": 2,\n  /* blk */ \"a\": 1\n}\n", &["a"]),
+            "{\n  \"b\": 2\n  /* blk */\n}\n",
+        );
+        assert_eq!(
+            remove("{ /* blk */ \"a\": 1, \"b\": 2 }\n", &["a"]),
+            "{ /* blk */ \"b\": 2 }\n",
+        );
     }
 }

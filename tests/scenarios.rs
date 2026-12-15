@@ -2286,3 +2286,23 @@ fn ac58_replacing_an_array_of_tables_by_an_empty_list_moves_its_comments() {
         "x = 1\n# ours\n# pinned\nservers = []\n"
     );
 }
+
+#[test]
+fn ac59_removing_the_last_jsonc_member_keeps_the_comment_on_its_line() {
+    let file = scratch("ac59").join("settings.json");
+    let declared = |declaration: Declaration, record: Record| {
+        target(&file, Format::Json, Schema::default(), declaration, record)
+    };
+    fs::write(&file, "{\n  \"keep\": true\n}\n").unwrap();
+    let first = applied(declared(
+        enforce([("tab", Value::Integer(2))]),
+        Record::default(),
+    ));
+    let written = String::from_utf8(bytes(&file)).unwrap();
+    fs::write(&file, written.replace("\"tab\": 2", "\"tab\": 2 // mine")).unwrap();
+    applied(declared(Declaration::default(), first.record));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "{\n  \"keep\": true\n  // mine\n}\n"
+    );
+}
