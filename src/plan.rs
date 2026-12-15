@@ -205,16 +205,14 @@ fn plan_target(read: &TargetSnapshot, force: &Force) -> Result<TargetPlan, PlanE
     };
 
     let units = derive(&target.schema, &target.declaration, document, target.format);
-    let current: Vec<(&Unit, Option<Vec<Hop>>)> =
-        units.iter().map(|unit| (unit, hops(&unit.key))).collect();
     let mut planner = Planner::new(document, target.format, force, recorded);
-    for (unit, hops) in &current {
+    for unit in &units {
         let entry = recorded.entries.get(&unit.key).copied();
-        planner.unit(unit, hops.as_deref(), entry);
+        planner.unit(unit, entry);
     }
     for (key, entry) in &recorded.entries {
-        if current.iter().all(|(unit, _)| unit.key != *key) {
-            planner.recorded(key, *entry, &target.schema, &current);
+        if units.iter().all(|unit| unit.key != *key) {
+            planner.recorded(key, *entry, &target.schema, &units);
         }
     }
 
@@ -280,55 +278,25 @@ fn plan_target(read: &TargetSnapshot, force: &Force) -> Result<TargetPlan, PlanE
     })
 }
 
-/// One step of a unit key: a map key, a keyed element, or a set element by its canonical JSON.
-#[derive(Debug, Clone, PartialEq)]
-enum Hop {
-    Key(String),
-    Select { field: String, literal: Literal },
-    Element(String),
+/// Whether `segment` selects an element of a list.
+fn in_list(segment: &Segment) -> bool {
+    !matches!(segment, Segment::Key(_))
 }
 
-impl Hop {
-    fn in_list(&self) -> bool {
-        !matches!(self, Self::Key(_))
-    }
-
-    fn matches(&self, element: &Value, format: Format) -> bool {
-        match self {
-            Self::Select { field, literal } => identify(element, field).as_ref() == Some(literal),
-            Self::Element(json) => element_key(element, format).as_ref() == Some(json),
-            Self::Key(_) => false,
-        }
+/// Whether `segment` selects `element` of a list.
+fn selects(segment: &Segment, element: &Value, format: Format) -> bool {
+    match segment {
+        Segment::Select { field, literal } => identify(element, field).as_ref() == Some(literal),
+        Segment::Element(json) => element_key(element, format).as_ref() == Some(json),
+        Segment::Key(_) | Segment::Any => false,
     }
 }
 
-/// Parses a unit key: a path, optionally ending in a set element `[=<canonical JSON>]`.
-fn hops(key: &UnitKey) -> Option<Vec<Hop>> {
-    let text = key.as_str();
-    let (path, element) = text
-        .strip_suffix(']')
-        .and_then(|inner| {
-            inner.rmatch_indices("[=").find_map(|(at, _)| {
-                let path = Path::parse(&text[..at]).ok()?;
-                Some((path, Some(Hop::Element(inner[at + 2..].to_owned()))))
-            })
-        })
-        .or_else(|| Some((Path::parse(text).ok()?, None)))?;
-    path.segments
-        .into_iter()
-        .map(|segment| match segment {
-            Segment::Key(key) => Some(Hop::Key(key)),
-            Segment::Select { field, literal } => Some(Hop::Select { field, literal }),
-            Segment::Any | Segment::Element(_) => None,
-        })
-        .chain(element.map(Some))
-        .collect()
-}
-
-/// Where a unit's hops lead in a document.
+/// Where a unit's segments lead in a document.
 enum Located<'a> {
     Present(Vec<Step>, &'a Value),
-    /// The first `found` hops lead to `steps`; `length` is the list the next hop selects in.
+    /// The first `found` segments lead to `steps`; `length` is the list the next segment
+    /// selects in.
     Missing {
         steps: Vec<Step>,
         found: usize,
@@ -337,19 +305,19 @@ enum Located<'a> {
     Duplicated,
 }
 
-fn locate<'a>(root: &'a Value, hops: &[Hop], format: Format) -> Located<'a> {
+fn locate<'a>(root: &'a Value, segments: &[Segment], format: Format) -> Located<'a> {
     let mut node = root;
     let mut steps = Vec::new();
-    for (found, hop) in hops.iter().enumerate() {
-        let next = match (hop, node) {
-            (Hop::Key(key), Value::Map(members)) => members
+    for (found, segment) in segments.iter().enumerate() {
+        let next = match (segment, node) {
+            (Segment::Key(key), Value::Map(members)) => members
                 .get(key)
                 .map(|member| (Step::Key(key.clone()), member)),
-            (Hop::Select { .. } | Hop::Element(_), Value::List(elements)) => {
+            (Segment::Select { .. } | Segment::Element(_), Value::List(elements)) => {
                 let mut matching = elements
                     .iter()
                     .enumerate()
-                    .filter(|(_, element)| hop.matches(element, format));
+                    .filter(|(_, element)| selects(segment, element, format));
                 match (matching.next(), matching.next()) {
                     (Some(_), Some(_)) => return Located::Duplicated,
                     (first, _) => first.map(|(index, element)| (Step::Index(index), element)),
@@ -376,16 +344,16 @@ fn locate<'a>(root: &'a Value, hops: &[Hop], format: Format) -> Located<'a> {
 
 /// Whether a record entry outside the derived units is an atomic unit of the current schema:
 /// neither a container, nor inside one other than through a refined element or member.
-fn atomic(hops: &[Hop], schema: &Schema) -> bool {
+fn atomic(segments: &[Segment], schema: &Schema) -> bool {
     let mut form: Vec<Segment> = Vec::new();
-    for hop in hops {
+    for segment in segments {
         let identity = schema
             .entries
             .iter()
             .find(|(path, _)| path.segments == form)
             .map(|(_, identity)| identity);
-        match (hop, identity) {
-            (Hop::Key(key), Some(Identity::Members))
+        match (segment, identity) {
+            (Segment::Key(key), Some(Identity::Members))
                 if !schema.names_member(
                     &[form.as_slice(), &[Segment::Key(key.clone())]].concat(),
                     &Identity::Members,
@@ -393,10 +361,10 @@ fn atomic(hops: &[Hop], schema: &Schema) -> bool {
             {
                 form.push(Segment::Any);
             }
-            (Hop::Select { field, .. }, Some(Identity::Keyed(keyed))) if field == keyed => {
+            (Segment::Select { field, .. }, Some(Identity::Keyed(keyed))) if field == keyed => {
                 form.push(Segment::Any);
             }
-            (Hop::Key(key), _) => form.push(Segment::Key(key.clone())),
+            (Segment::Key(key), _) => form.push(Segment::Key(key.clone())),
             _ => return false,
         }
     }
@@ -591,10 +559,10 @@ fn decision(outcome: Outcome, entry: Option<Entry>, write: Option<Write>) -> Dec
     }
 }
 
-/// A declared comment of the unit at `key`, reached by `hops`; `fresh` when the tool did not
+/// A declared comment of the unit at `key`, reached by `segments`; `fresh` when the tool did not
 /// own it before, with the index of the comment edit that puts it in, if any.
 struct Candidate {
-    hops: Vec<Hop>,
+    segments: Vec<Segment>,
     key: UnitKey,
     comment: Comment,
     fresh: bool,
@@ -604,7 +572,7 @@ struct Candidate {
 /// A list element created with every unit planned inside it.
 struct NewElement {
     at: Vec<Step>,
-    element: Option<Hop>,
+    element: Option<Segment>,
     value: Value,
 }
 
@@ -625,7 +593,7 @@ struct Planner<'a> {
     comment_edits: Vec<Edit>,
     replaces: Vec<(Vec<Step>, Value)>,
     creates: Vec<NewElement>,
-    removals: Vec<(Vec<Hop>, Vec<Step>)>,
+    removals: Vec<(Vec<Segment>, Vec<Step>)>,
     /// The containers the tool created: those recorded, and those this plan creates.
     created: BTreeSet<UnitKey>,
     unresolved: bool,
@@ -652,10 +620,11 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn unit(&mut self, unit: &Unit, hops: Option<&[Hop]>, entry: Option<Entry>) {
-        let located = hops.map(|hops| locate(&self.document.value, hops, self.format));
+    fn unit(&mut self, unit: &Unit, entry: Option<Entry>) {
+        let segments = unit.key.segments();
+        let located = locate(&self.document.value, segments, self.format);
         let read = match &located {
-            Some(Located::Present(steps, _)) => Some(steps.clone()),
+            Located::Present(steps, _) => Some(steps.clone()),
             _ => None,
         };
         let recorded = self.recorded_comments;
@@ -664,17 +633,15 @@ impl<'a> Planner<'a> {
             self.document.commented.contains(steps) && self.foreign_comment(steps, owned)
         });
         let reshaped = entry.is_none()
-            && match (&located, hops) {
-                (Some(Located::Present(at, value)), Some(hops)) => {
-                    self.recorded_within(&unit.key, hops, at, value)
-                }
-                (Some(Located::Missing { steps, found, .. }), Some(hops))
+            && match &located {
+                Located::Present(at, value) => self.recorded_within(&unit.key, segments, at, value),
+                Located::Missing { steps, found, .. }
                     if matches!(
                         unit.current,
                         Current::UnderScalar | Current::InWrongContainer
                     ) =>
                 {
-                    self.recorded_scalar(&hops[..*found], steps)
+                    self.recorded_scalar(&segments[..*found], steps)
                 }
                 _ => false,
             };
@@ -704,19 +671,12 @@ impl<'a> Planner<'a> {
         let rewritten = matches!(decision.write, Some(Write::Replace(_) | Write::Remove));
         let placed = match decision.write {
             None => read.clone(),
-            Some(write) => self.write(write, located, hops, reshaped),
+            Some(write) => self.write(write, located, segments, reshaped),
         };
         if (conflicted || kept) && !owned.is_empty() {
             self.comments.insert(unit.key.clone(), owned.to_vec());
         } else if commenting && !conflicted {
-            self.comment(
-                unit,
-                hops,
-                owned,
-                read.as_deref(),
-                placed.as_deref(),
-                rewritten,
-            );
+            self.comment(unit, owned, read.as_deref(), placed.as_deref(), rewritten);
         }
     }
 
@@ -724,40 +684,37 @@ impl<'a> Planner<'a> {
     fn write(
         &mut self,
         write: Write,
-        located: Option<Located<'_>>,
-        hops: Option<&[Hop]>,
+        located: Located<'_>,
+        segments: &[Segment],
         reshaped: bool,
     ) -> Option<Vec<Step>> {
-        match (write, located, hops) {
-            (Write::Replace(value), Some(Located::Present(at, _)), _) => {
+        match (write, located) {
+            (Write::Replace(value), Located::Present(at, _)) => {
                 self.replaces.push((at.clone(), value));
                 Some(at)
             }
-            (Write::Remove, Some(Located::Present(at, _)), Some(hops)) => {
-                self.removals.push((hops.to_vec(), at));
+            (Write::Remove, Located::Present(at, _)) => {
+                self.removals.push((segments.to_vec(), at));
                 None
             }
-            (Write::Create(value), Some(Located::Missing { steps, found, .. }), Some(hops))
-                if reshaped =>
-            {
-                self.reshape(steps, hops, found, value)
+            (Write::Create(value), Located::Missing { steps, found, .. }) if reshaped => {
+                self.reshape(steps, segments, found, value)
             }
             (
                 Write::Create(value),
-                Some(Located::Missing {
+                Located::Missing {
                     steps,
                     found,
                     length,
-                }),
-                Some(hops),
+                },
             ) => {
-                let parents = found..hops.len().saturating_sub(1);
+                let parents = found..segments.len().saturating_sub(1);
                 self.created.extend(
                     parents
-                        .filter(|&depth| matches!(hops[depth], Hop::Key(_)))
-                        .filter_map(|depth| address(&hops[..=depth])),
+                        .filter(|&depth| matches!(segments[depth], Segment::Key(_)))
+                        .filter_map(|depth| address(&segments[..=depth])),
                 );
-                self.create(steps, &hops[found..], length, value)
+                self.create(steps, &segments[found..], length, value)
             }
             _ => {
                 self.unresolved = true;
@@ -774,7 +731,6 @@ impl<'a> Planner<'a> {
     fn comment(
         &mut self,
         unit: &Unit,
-        hops: Option<&[Hop]>,
         owned: &[Comment],
         read: Option<&[Step]>,
         placed: Option<&[Step]>,
@@ -818,11 +774,9 @@ impl<'a> Planner<'a> {
                     text: comment.text.clone(),
                 });
             }
-            if let Some(hops) = hops
-                && (mine || !held(comment))
-            {
+            if mine || !held(comment) {
                 self.candidates.push(Candidate {
-                    hops: hops.to_vec(),
+                    segments: unit.key.segments().to_vec(),
                     key: unit.key.clone(),
                     comment: comment.clone(),
                     fresh: !mine,
@@ -887,7 +841,13 @@ impl<'a> Planner<'a> {
 
     /// Whether `value`, at `at`, is a container the tool created that holds nothing but
     /// units it owns as recorded: what the tool wrote when the unit had another shape.
-    fn recorded_within(&self, key: &UnitKey, outer: &[Hop], at: &[Step], value: &Value) -> bool {
+    fn recorded_within(
+        &self,
+        key: &UnitKey,
+        outer: &[Segment],
+        at: &[Step],
+        value: &Value,
+    ) -> bool {
         if !self.created.contains(key) {
             return false;
         }
@@ -896,11 +856,11 @@ impl<'a> Planner<'a> {
             .iter()
             .filter(|(_, entry)| matches!(entry, Entry::Owned { .. }))
             .filter_map(|(inner, entry)| {
-                let inner = hops(inner)?;
+                let inner = inner.segments();
                 if inner.len() <= outer.len() || !inner.starts_with(outer) {
                     return None;
                 }
-                match locate(&self.document.value, &inner, self.format) {
+                match locate(&self.document.value, inner, self.format) {
                     Located::Present(steps, held)
                         if canonical_hash(held, self.format).ok().as_ref()
                             == Some(entry.hash()) =>
@@ -916,7 +876,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Whether the scalar at `steps`, where `outer` leads, is one the tool owns as recorded.
-    fn recorded_scalar(&self, outer: &[Hop], steps: &[Step]) -> bool {
+    fn recorded_scalar(&self, outer: &[Segment], steps: &[Step]) -> bool {
         let held = value_at(&self.document.value, steps);
         let entry = address(outer).and_then(|key| self.recorded.get(&key));
         match (held, entry) {
@@ -930,22 +890,22 @@ impl<'a> Planner<'a> {
     }
 
     /// Replaces the scalar the tool owns at `at` with the container the units below it build,
-    /// `value` at `hops` past the first `found`.
+    /// `value` at `segments` past the first `found`.
     fn reshape(
         &mut self,
         at: Vec<Step>,
-        hops: &[Hop],
+        segments: &[Segment],
         found: usize,
         value: Value,
     ) -> Option<Vec<Step>> {
-        self.created.extend(address(&hops[..found]));
-        let rest = &hops[found..];
+        self.created.extend(address(&segments[..found]));
+        let rest = &segments[found..];
         let index = self
             .replaces
             .iter()
             .position(|(held, _)| *held == at)
             .unwrap_or_else(|| {
-                let empty = if rest.first().is_some_and(Hop::in_list) {
+                let empty = if rest.first().is_some_and(in_list) {
                     Value::List(Vec::new())
                 } else {
                     Value::Map(BTreeMap::new())
@@ -960,15 +920,14 @@ impl<'a> Planner<'a> {
 
     /// The created containers some recorded entry still lies in.
     fn containers(&self) -> BTreeSet<UnitKey> {
-        let entries: Vec<Vec<Hop>> = self.entries.keys().filter_map(hops).collect();
         self.created
             .iter()
             .filter(|container| {
-                hops(container).is_some_and(|container| {
-                    entries
-                        .iter()
-                        .any(|entry| entry.len() > container.len() && entry.starts_with(&container))
-                })
+                let container = container.segments();
+                self.entries
+                    .keys()
+                    .map(UnitKey::segments)
+                    .any(|entry| entry.len() > container.len() && entry.starts_with(container))
             })
             .cloned()
             .collect()
@@ -976,26 +935,18 @@ impl<'a> Planner<'a> {
 
     /// Plans a record entry that no derived unit matches: an atomic unit of the current
     /// schema is decided as undeclared; any other entry is stale and released.
-    fn recorded(
-        &mut self,
-        key: &UnitKey,
-        entry: Entry,
-        schema: &Schema,
-        current: &[(&Unit, Option<Vec<Hop>>)],
-    ) {
-        let hops = hops(key).filter(|hops| {
-            atomic(hops, schema)
-                && current.iter().all(|(_, other)| {
-                    other
-                        .as_ref()
-                        .is_none_or(|other| !(other.starts_with(hops) || hops.starts_with(other)))
-                })
-        });
-        let Some(hops) = hops else {
+    fn recorded(&mut self, key: &UnitKey, entry: Entry, schema: &Schema, current: &[Unit]) {
+        let segments = key.segments();
+        let held = atomic(segments, schema)
+            && current.iter().all(|other| {
+                let other = other.key.segments();
+                !(other.starts_with(segments) || segments.starts_with(other))
+            });
+        if !held {
             self.outcomes.insert(key.clone(), Outcome::Released);
             return;
-        };
-        let current = match locate(&self.document.value, &hops, self.format) {
+        }
+        let current = match locate(&self.document.value, segments, self.format) {
             Located::Present(steps, _)
                 if (1..=steps.len())
                     .any(|depth| self.document.duplicated.contains(&steps[..depth])) =>
@@ -1011,19 +962,19 @@ impl<'a> Planner<'a> {
             current,
             declared: None,
         };
-        self.unit(&unit, Some(&hops), Some(entry));
+        self.unit(&unit, Some(entry));
     }
 
-    /// Creates `value` at `rest`, the hops missing below `steps`: missing keys become
+    /// Creates `value` at `rest`, the segments missing below `steps`: missing keys become
     /// parents, and a missing list element is appended once with every unit inside it.
     fn create(
         &mut self,
         steps: Vec<Step>,
-        rest: &[Hop],
+        rest: &[Segment],
         length: usize,
         value: Value,
     ) -> Option<Vec<Step>> {
-        let Some(split) = rest.iter().position(Hop::in_list) else {
+        let Some(split) = rest.iter().position(in_list) else {
             let at: Vec<Step> = steps
                 .into_iter()
                 .chain(rest.iter().filter_map(key_step))
@@ -1042,7 +993,7 @@ impl<'a> Planner<'a> {
             .chain([Step::Index(index)])
             .collect();
         let element = &rest[split];
-        let created = if let Hop::Select { field, literal } = element {
+        let created = if let Segment::Select { field, literal } = element {
             let created = self
                 .creates
                 .iter()
@@ -1146,18 +1097,19 @@ impl<'a> Planner<'a> {
         let mut parents: Vec<(Vec<Step>, Option<&str>)> = self
             .removals
             .iter()
-            .flat_map(|(hops, at)| {
-                hops.iter()
+            .flat_map(|(segments, at)| {
+                segments
+                    .iter()
                     .enumerate()
-                    .take(hops.len().saturating_sub(1))
-                    .filter_map(|(depth, hop)| match hop {
-                        Hop::Select { field, .. } => {
+                    .take(segments.len().saturating_sub(1))
+                    .filter_map(|(depth, segment)| match segment {
+                        Segment::Select { field, .. } => {
                             Some((at[..=depth].to_vec(), Some(field.as_str())))
                         }
-                        Hop::Key(_) => address(&hops[..=depth])
+                        Segment::Key(_) => address(&segments[..=depth])
                             .is_some_and(|container| self.created.contains(&container))
                             .then(|| (at[..=depth].to_vec(), None)),
-                        Hop::Element(_) => None,
+                        Segment::Element(_) | Segment::Any => None,
                     })
             })
             .collect();
@@ -1197,25 +1149,25 @@ pub(crate) fn blocking<'a>(
     format: Format,
     key: &UnitKey,
 ) -> Option<(UnitKey, &'a Value)> {
-    let hops = hops(key)?;
-    let Located::Missing { steps, found, .. } = locate(&document.value, &hops, format) else {
+    let segments = key.segments();
+    let Located::Missing { steps, found, .. } = locate(&document.value, segments, format) else {
         return None;
     };
     let held = value_at(&document.value, &steps)?;
     if matches!(held, Value::Map(_) | Value::List(_)) {
         return None;
     }
-    Some((address(&hops[..found])?, held))
+    Some((address(&segments[..found])?, held))
 }
 
 /// The comments `document` ends a line with where `unit` declares a comment ending that
 /// line, and the declared comments it holds above a value: what adopting the unit takes over,
 /// so the declared ones replace them.
 pub(crate) fn superseded(document: &Document, format: Format, unit: &Unit) -> Vec<Comment> {
-    let (Some(declared), Some(hops)) = (&unit.declared, hops(&unit.key)) else {
+    let Some(declared) = &unit.declared else {
         return Vec::new();
     };
-    let Located::Present(at, _) = locate(&document.value, &hops, format) else {
+    let Located::Present(at, _) = locate(&document.value, unit.key.segments(), format) else {
         return Vec::new();
     };
     declared
@@ -1253,7 +1205,7 @@ fn steps(at: &[Step], within: &[Within]) -> Vec<Step> {
 
 /// Whether `document` holds the comment of `candidate` where it is declared.
 fn placed(document: &Document, format: Format, candidate: &Candidate) -> bool {
-    match locate(&document.value, &candidate.hops, format) {
+    match locate(&document.value, &candidate.segments, format) {
         Located::Present(at, _) => holds(
             &document.notes,
             &steps(&at, &candidate.comment.within),
@@ -1271,53 +1223,54 @@ fn holds(notes: &BTreeMap<Vec<Step>, Notes>, at: &[Step], comment: &Comment) -> 
     })
 }
 
-/// The address of the container `hops` lead to; `None` inside a set element.
-fn address(hops: &[Hop]) -> Option<UnitKey> {
-    let segments = hops
+/// The address of the container `segments` lead to; `None` inside a set element.
+fn address(segments: &[Segment]) -> Option<UnitKey> {
+    let inside = segments
         .iter()
-        .map(|hop| match hop {
-            Hop::Key(key) => Some(Segment::Key(key.clone())),
-            Hop::Select { field, literal } => Some(Segment::Select {
-                field: field.clone(),
-                literal: literal.clone(),
-            }),
-            Hop::Element(_) => None,
+        .any(|segment| matches!(segment, Segment::Element(_)));
+    (!inside).then(|| {
+        UnitKey::of(&Path {
+            segments: segments.to_vec(),
         })
-        .collect::<Option<_>>()?;
-    Some(UnitKey::of(&Path { segments }))
+    })
 }
 
-/// The position `hops` lead to inside `value`, a value placed at `at`.
-fn placed_in(at: &[Step], value: &Value, hops: &[Hop], format: Format) -> Option<Vec<Step>> {
-    match locate(value, hops, format) {
+/// The position `segments` lead to inside `value`, a value placed at `at`.
+fn placed_in(
+    at: &[Step],
+    value: &Value,
+    segments: &[Segment],
+    format: Format,
+) -> Option<Vec<Step>> {
+    match locate(value, segments, format) {
         Located::Present(steps, _) => Some([at, &steps].concat()),
         Located::Missing { .. } | Located::Duplicated => None,
     }
 }
 
-fn key_step(hop: &Hop) -> Option<Step> {
-    match hop {
-        Hop::Key(key) => Some(Step::Key(key.clone())),
-        Hop::Select { .. } | Hop::Element(_) => None,
+fn key_step(segment: &Segment) -> Option<Step> {
+    match segment {
+        Segment::Key(key) => Some(Step::Key(key.clone())),
+        Segment::Select { .. } | Segment::Element(_) | Segment::Any => None,
     }
 }
 
-/// Builds `value` into a new element along `hops`, adding the containers they need.
-fn insert(node: &mut Value, hops: &[Hop], value: Value) {
-    let Some((hop, rest)) = hops.split_first() else {
+/// Builds `value` into a new element along `segments`, adding the containers they need.
+fn insert(node: &mut Value, segments: &[Segment], value: Value) {
+    let Some((segment, rest)) = segments.split_first() else {
         *node = value;
         return;
     };
-    match (hop, node) {
-        (Hop::Key(key), Value::Map(members)) => {
-            let empty = if rest.first().is_some_and(Hop::in_list) {
+    match (segment, node) {
+        (Segment::Key(key), Value::Map(members)) => {
+            let empty = if rest.first().is_some_and(in_list) {
                 Value::List(Vec::new())
             } else {
                 Value::Map(BTreeMap::new())
             };
             insert(members.entry(key.clone()).or_insert(empty), rest, value);
         }
-        (Hop::Select { field, literal }, Value::List(elements)) => {
+        (Segment::Select { field, literal }, Value::List(elements)) => {
             let index = elements
                 .iter()
                 .position(|element| identify(element, field).as_ref() == Some(literal))
@@ -1330,7 +1283,7 @@ fn insert(node: &mut Value, hops: &[Hop], value: Value) {
                 });
             insert(&mut elements[index], rest, value);
         }
-        (Hop::Element(_), Value::List(elements)) => elements.push(value),
+        (Segment::Element(_), Value::List(elements)) => elements.push(value),
         _ => {}
     }
 }
