@@ -2306,3 +2306,98 @@ fn ac59_removing_the_last_jsonc_member_keeps_the_comment_on_its_line() {
         "{\n  \"keep\": true\n  // mine\n}\n"
     );
 }
+
+#[test]
+fn ac60_a_comment_that_cannot_be_placed_writes_nothing_on_the_next_run() {
+    let file = scratch("ac60").join("c.toml");
+    let declared = |record: Record| {
+        toml(
+            &file,
+            noted(
+                "run",
+                list([text("a"), text("b")]),
+                &[(&[Within::Index(1)], Slot::Trailing, "slow")],
+            ),
+            record,
+        )
+    };
+    let first = applied(declared(Record::default()));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "run = [\"a\", \"b\"]\n"
+    );
+    let again = planned(vec![declared(first.record)], Force::Off);
+    assert_eq!(again.documents().count(), 0);
+}
+
+#[test]
+fn ac61_comments_land_on_the_first_run_of_a_shape_change_or_a_nested_create() {
+    let dir = scratch("ac61");
+    let file = dir.join("ci.yml");
+    let declared = |schema: Schema, value: Value, record: Record| {
+        target(
+            &file,
+            Format::Yaml,
+            schema,
+            noted(
+                "run",
+                value,
+                &[(&[Within::Index(1)], Slot::Trailing, "slow")],
+            ),
+            record,
+        )
+    };
+    let set = || schema([("run", Identity::Set)]);
+    let first = applied(target(
+        &file,
+        Format::Yaml,
+        Schema::default(),
+        enforce([("run", text("build && check"))]),
+        Record::default(),
+    ));
+    let listed = || list([text("build"), text("check")]);
+    let reshaped = applied(declared(set(), listed(), first.record));
+    assert_eq!(
+        reshaped.outcomes.get(&key("run[=\"check\"]")),
+        Some(&Outcome::Created)
+    );
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "run:\n  - build\n  - check # slow\n"
+    );
+    let again = planned(vec![declared(set(), listed(), reshaped.record)], Force::Off);
+    assert_eq!(again.documents().count(), 0);
+
+    let file = dir.join("hooks.yml");
+    let repos = |record: Record| {
+        target(
+            &file,
+            Format::Yaml,
+            schema([
+                ("repos", Identity::Keyed("id".to_owned())),
+                ("repos[].args", Identity::Set),
+            ]),
+            noted(
+                "repos",
+                list([map([("id", text("ruff")), ("args", list([text("--fix")]))])]),
+                &[(
+                    &[
+                        Within::Index(0),
+                        Within::Key("args".to_owned()),
+                        Within::Index(0),
+                    ],
+                    Slot::Trailing,
+                    "autofix",
+                )],
+            ),
+            record,
+        )
+    };
+    let created = applied(repos(Record::default()));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "repos:\n  - args:\n      - \"--fix\" # autofix\n    id: ruff\n"
+    );
+    let again = planned(vec![repos(created.record)], Force::Off);
+    assert_eq!(again.documents().count(), 0);
+}
