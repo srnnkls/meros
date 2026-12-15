@@ -64,19 +64,28 @@ impl Path {
 
     /// The path's segments, in order.
     #[must_use]
-    #[expect(clippy::todo, reason = "implemented by PF-004")]
     pub fn segments(&self) -> &[Segment] {
-        todo!()
+        &self.segments
     }
 
     /// Whether `prefix` leads to this path: each of its segments equals the one at its
     /// position here, and `[]` after the first matches any one segment.
     #[must_use]
-    #[expect(clippy::todo, reason = "implemented by PF-004")]
-    #[expect(unused_variables, reason = "implemented by PF-004")]
     pub fn starts_with(&self, prefix: &Path) -> bool {
-        todo!()
+        leads(&prefix.segments, &self.segments)
     }
+}
+
+/// Whether the segments `prefix` lead to `subject`, by the rule of `Path::starts_with`.
+pub(crate) fn leads(prefix: &[Segment], subject: &[Segment]) -> bool {
+    prefix.len() <= subject.len()
+        && prefix
+            .iter()
+            .zip(subject)
+            .enumerate()
+            .all(|(index, (expected, held))| {
+                expected == held || (index > 0 && *expected == Segment::Any)
+            })
 }
 
 struct Parser<'a> {
@@ -212,10 +221,6 @@ fn is_bare_key(c: char) -> bool {
 }
 
 impl fmt::Display for Path {
-    #[expect(
-        clippy::todo,
-        reason = "set element rendering is implemented by PF-004"
-    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (index, segment) in self.segments.iter().enumerate() {
             match segment {
@@ -236,7 +241,7 @@ impl fmt::Display for Path {
                     write!(f, "={literal}]")?;
                 }
                 Segment::Any => f.write_str("[]")?,
-                Segment::Element(_) => todo!(),
+                Segment::Element(json) => write!(f, "[={json}]")?,
             }
         }
         Ok(())
@@ -418,5 +423,38 @@ mod tests {
             nested.to_string(),
             r#"schema entry tool."x y".z lies inside the atomic unit tool."x y""#
         );
+    }
+
+    #[test]
+    fn starts_with_compares_segment_by_segment() {
+        let path = Path::parse(r#"repos[id="ruff"].args"#).unwrap();
+        let starts = |prefix: &str| path.starts_with(&Path::parse(prefix).unwrap());
+        assert!(starts("repos"));
+        assert!(starts("repos[]"));
+        assert!(starts(r#"repos[id="ruff"]"#));
+        assert!(starts(r#"repos[id="ruff"].args"#));
+        assert!(!starts("repo"));
+        assert!(!starts(r#"repos[id="black"]"#));
+        assert!(!starts(r#"repos[id="ruff"].args.more"#));
+
+        let schema = Path::parse("repos[].args").unwrap();
+        assert!(schema.starts_with(&Path::parse("repos[]").unwrap()));
+        assert!(!Path::parse("repos").unwrap().starts_with(&schema));
+        assert!(!schema.starts_with(&Path::parse(r#"repos[id="ruff"]"#).unwrap()));
+        assert!(
+            Path::parse("mcpServers.a.env")
+                .unwrap()
+                .starts_with(&Path::parse("mcpServers[].env").unwrap())
+        );
+    }
+
+    #[test]
+    fn display_writes_a_set_element_as_its_json() {
+        let element = || Segment::Element(r#""a]b""#.to_owned());
+        let path = Path {
+            segments: vec![key("plugins"), element()],
+        };
+        assert_eq!(path.to_string(), r#"plugins[="a]b"]"#);
+        assert_eq!(path.segments(), [key("plugins"), element()]);
     }
 }
