@@ -639,8 +639,8 @@ impl<'a> Planner<'a> {
             force: self.force,
             format: self.format,
         };
-        let mine = decide.mine() && !matches!(entry, Some(Entry::Seeded { .. }));
         let decision = decide.decide();
+        let mine = decide.mine() && matches!(decision.entry, Some(Entry::Owned { .. }));
         let conflicted = matches!(decision.outcome, Some(Outcome::Conflict(_)));
         let commenting = mine
             || matches!(

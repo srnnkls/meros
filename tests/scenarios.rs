@@ -2461,3 +2461,50 @@ fn ac63_a_toml_value_reshaped_into_an_inline_table_takes_no_comments() {
         assert_eq!(again.documents().count(), 0, "{slot:?}");
     }
 }
+
+#[test]
+fn ac64_a_seeded_value_switched_to_enforce_has_its_comments_planned() {
+    let file = scratch("ac64").join("c.toml");
+    let declared = |value: &str, policy: Policy, comment: &str, record: Record| {
+        toml(
+            &file,
+            noted_as("a", text(value), policy, &[(&[], Slot::Trailing, comment)]),
+            record,
+        )
+    };
+    let seeded = applied(declared("x", Policy::CreateOnly, "seed", Record::default()));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "a = \"x\" # seed\n"
+    );
+    let enforced = applied(declared("y", Policy::Enforce, "v2", seeded.record));
+    assert_eq!(String::from_utf8(bytes(&file)).unwrap(), "a = \"y\" # v2\n");
+    let again = planned(
+        vec![declared("y", Policy::Enforce, "v2", enforced.record)],
+        Force::Off,
+    );
+    assert_eq!(again.documents().count(), 0);
+
+    let file = scratch("ac64").join("ci.yml");
+    let steps = |value: Value, policy: Policy, comments: &[(&[Within], Slot, &str)], record| {
+        yaml(&file, noted_as("steps", value, policy, comments), record)
+    };
+    let seeded = applied(steps(
+        list([text("a"), text("b")]),
+        Policy::CreateOnly,
+        &[(&[Within::Index(1)], Slot::Trailing, "slow")],
+        Record::default(),
+    ));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "steps:\n  - a\n  - b # slow\n"
+    );
+    let enforced = applied(steps(
+        list([text("a")]),
+        Policy::Enforce,
+        &[],
+        seeded.record,
+    ));
+    assert_eq!(String::from_utf8(bytes(&file)).unwrap(), "steps:\n  - a\n");
+    assert!(enforced.record.comments.is_empty(), "{:?}", enforced.record);
+}
