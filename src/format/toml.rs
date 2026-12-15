@@ -259,6 +259,7 @@ fn apply(document: &mut DocumentMut, edit: &Edit) -> Option<()> {
 /// Rewrites the text holding the comments in `slot` beside the value at `at` by `change`: a
 /// key's or table header's prefix and its value's or header's suffix, and in a multi-line
 /// array an element's lines above it and the rest of its line after its comma.
+/// An inline table's members, which stay on one line, take none.
 fn rewrite(
     document: &mut DocumentMut,
     at: &[Step],
@@ -273,6 +274,7 @@ fn rewrite(
         (Item::Value(Toml::Array(array)), Step::Index(index)) => {
             rewrite_element(array, *index, slot, change);
         }
+        (Item::Value(Toml::InlineTable(_)), Step::Key(_)) => {}
         (parent, Step::Key(key)) => {
             let table = parent.as_table_like_mut()?;
             match (slot, table.get(key)?.is_value()) {

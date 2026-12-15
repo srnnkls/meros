@@ -2428,3 +2428,36 @@ fn ac62_an_owned_change_in_a_workflow_keeps_the_text_of_untouched_scalars() {
         "on: push\njobs:\n  test:\n    runs-on: 'ubuntu-latest'\n    steps:\n      - uses: actions/checkout@bbb # v4\n      - run: |\n          cargo test\n          cargo clippy\n"
     );
 }
+
+#[test]
+fn ac63_a_toml_value_reshaped_into_an_inline_table_takes_no_comments() {
+    for (name, within, slot) in [
+        ("ac63-trailing", "a", Slot::Trailing),
+        ("ac63-above", "b", Slot::Above),
+    ] {
+        let file = scratch(name).join("c.toml");
+        let first = applied(toml(
+            &file,
+            enforce([("tool", text("x"))]),
+            Record::default(),
+        ));
+        let declared = |record: Record| {
+            target(
+                &file,
+                Format::Toml,
+                schema([("tool", Identity::Members)]),
+                noted(
+                    "tool",
+                    map([("a", Value::Integer(1)), ("b", Value::Integer(2))]),
+                    &[(&[Within::Key(within.to_owned())], slot, "why")],
+                ),
+                record,
+            )
+        };
+        let reshaped = applied(declared(first.record));
+        let written = String::from_utf8(bytes(&file)).unwrap();
+        assert_eq!(written, "tool = { a = 1, b = 2 }\n", "{slot:?}");
+        let again = planned(vec![declared(reshaped.record)], Force::Off);
+        assert_eq!(again.documents().count(), 0, "{slot:?}");
+    }
+}
