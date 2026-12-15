@@ -477,6 +477,9 @@ fn remove(root: &CstRootNode, at: &[Step]) -> Option<String> {
 /// `CstNode::remove` would delete: a comment before it stays, and so does one ending the line,
 /// where a last member gives up the previous member's comma instead of its own.
 fn remove_keeping_comments(root: &CstRootNode, node: &CstNode) -> Option<String> {
+    if let Some(text) = remove_before_inner_comment(root, node) {
+        return Some(text);
+    }
     let before: Vec<CstNode> = node
         .previous_siblings()
         .take_while(|part| part.is_trivia() && !part.is_newline())
@@ -519,6 +522,20 @@ fn remove_keeping_comments(root: &CstRootNode, node: &CstNode) -> Option<String>
     {
         text.remove(offset(&previous));
     }
+    Some(text)
+}
+
+/// The text of `root` without `node` and its comma when a comment sits between them: the
+/// comment takes the member's place.
+fn remove_before_inner_comment(root: &CstRootNode, node: &CstNode) -> Option<String> {
+    let comma = node.trailing_comma()?;
+    let comment = node
+        .next_siblings()
+        .take_while(|part| !part.is_comma())
+        .find(CstNode::is_comment)?;
+    let mut text = root.to_string();
+    text.remove(offset(&comma.into()));
+    text.replace_range(offset(node)..offset(&comment), "");
     Some(text)
 }
 
