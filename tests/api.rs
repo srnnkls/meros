@@ -231,6 +231,18 @@ fn a_v0_5_2_record_round_trips_and_plans_as_it_did() {
             (r#"repos[id="ruff"].rev"#, &Outcome::Unchanged),
         ]
     );
+    let kept: Vec<&str> = plan
+        .targets()
+        .flat_map(|target| target.record().entries.keys())
+        .map(UnitKey::as_str)
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            r#"repos[id="mypy"].rev"#,
+            r#"repos[id="ruff"].args[="--fix]x"]"#,
+        ]
+    );
 }
 
 #[test]

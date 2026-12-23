@@ -181,6 +181,12 @@ impl TargetPlan {
         self.verification == Verification::Verified
     }
 
+    /// The record an apply of the plan returns for the target.
+    #[must_use]
+    pub fn record(&self) -> &Record {
+        &self.record
+    }
+
     /// The target's non-blocking reports.
     #[must_use]
     pub fn notices(&self) -> &[Notice] {
