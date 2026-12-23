@@ -6,6 +6,8 @@ mod comment;
 mod error;
 mod format;
 mod fs;
+mod ledger;
+mod locate;
 mod path;
 mod plan;
 mod read;

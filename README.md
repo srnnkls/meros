@@ -18,7 +18,7 @@ meros handles TOML, JSON with comments (JSONC) and YAML. It runs on Unix only.
 - *Path* — taxis's grammar: TOML bare and quoted keys joined by `.`, and `[field=literal]` selectors with a TOML string, integer or boolean literal. There are no indexes. `[]`, meaning any element or member, appears only in schema paths and force prefixes.
 - *Schema* — the identity of each container path in one file. A path without an entry is one atomic unit.
 - *Declaration* — the desired value and policy per path for one file, expanded into units through the schema.
-- *Record* — what the tool last wrote in one file: a hash scheme and, per unit key, an `Owned` or `Seeded` entry holding the SHA-256 of the written value, plus the containers the tool created around its entries. It is a plain serde value that the caller stores; a `meros-1` record with a key that is not a canonical path, optionally ending in one `[=<JSON>]` in RFC 8785 form, fails to deserialize.
+- *Record* — what the tool last wrote in one file: a hash scheme and, per unit key, an `Owned` or `Seeded` entry holding the SHA-256 of the written value, plus the containers the tool created around its entries, keyed list elements included. It is a plain serde value that the caller stores; a `meros-1` record with a key that is not a canonical path, optionally ending in one `[=<JSON>]` in RFC 8785 form, fails to deserialize.
 - *Mine* — a unit is mine iff the record has an entry for it and the unit's current value hashes to that entry.
 - *Released* — the record entry is dropped and the file keeps the value.
 
@@ -30,7 +30,13 @@ An absent recorded unit is not mine, so a value another writer deleted is never 
 
 Comments follow the same rule. A declared comment the file already holds is the tool's only if the record has it or the tool wrote it into a slot that was empty, and the tool writes no comment into a slot holding one it does not own. Only an `Owned` unit that is mine, or one the plan creates, removes or forces, has its comments planned; a `CreateOnly` unit keeps its comment records while it stays declared and drops them when released, leaving the comments in the file.
 
-Units come from the current schema only. A record entry that no current unit matches, such as one left behind when a path switches from atomic to set, is dropped and reported released without touching the file.
+Ownership does not depend on the schema. A record entry finds its value by its own key, so what the tool wrote stays the tool's when its path gets another identity, and three rules decide every plan:
+
+1. meros takes out what the tool wrote and finds unchanged, entry by entry, with the containers it created once nothing is left in them. A seeded value is the user's.
+2. It writes the declaration into what is left, as into a file it never touched. What is left stays, and conflicts where it is in the way.
+3. A recorded value that someone edited or deleted conflicts where the declaration would write it again or write into it, and is released otherwise.
+
+A list of strings can thus become a list of tables, a map or a number, and turn back. The user's elements stay in a list that remains a list, and keep one from becoming anything else. The rules describe the result; a value that stays declared is edited in place.
 
 ## Identity
 
@@ -43,7 +49,7 @@ The schema gives each container path one of four identities:
 | `Keyed(field)` | each map element of a list, addressed `path[field=literal]`        | a list of maps   |
 | `Members`      | each member of a map, addressed `path.name`                        | a map, or `path.name` directly |
 
-A schema entry under `path[]` refines the elements of a keyed list or the members of a map. A refined element is no longer a unit itself: its units are the refined paths plus one atomic unit per other declared field, and its identity field belongs to its address. With `repos` as `Keyed(id)` and `repos[].args` as `Set`, each argument of `repos[id="ruff"]` is its own unit, `repos[id="ruff"].rev` is another, and the element is created with its `id` when its first unit is created and removed when its last unit is removed and only `id` remains.
+A schema entry under `path[]` refines the elements of a keyed list or the members of a map. A refined element is no longer a unit itself: its units are the refined paths plus one atomic unit per other declared field, and its identity field belongs to its address. With `repos` as `Keyed(id)` and `repos[].args` as `Set`, each argument of `repos[id="ruff"]` is its own unit, `repos[id="ruff"].rev` is another, and the element is created with its `id` when its first unit is created and removed when its last unit is removed and only `id` remains, if the tool created it.
 
 An entry for one named member of a `Members` container, `path.name`, refines that member alone; its siblings stay atomic units. With `workspace` and `workspace.package` both `Members`, `workspace.resolver` is one unit and each key of `workspace.package` is another, so a tool can own `workspace.package.edition` beside the user's `workspace.package.license`. A container refines its members either through `[]` or by name, not both.
 
@@ -63,20 +69,22 @@ Planning gives every unit one outcome:
 | Outcome           | When                                                                                                                  |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------- |
 | `Unchanged`       | an `Enforce` unit already holds the declared value, recorded only while mine; a `CreateOnly` unit is recorded or present |
-| `Created`         | a declared unit is absent and unrecorded                                                                              |
+| `Created`         | a declared unit is absent and unrecorded, or another value of the tool's makes room for it                            |
 | `Replaced`        | an `Enforce` unit is mine and differs from the declared value                                                         |
-| `Removed`         | an undeclared unit with an `Owned` entry is still mine                                                                |
-| `Released`        | an undeclared unit is recorded but not mine or has a `Seeded` entry, or no current unit matches an entry; the file keeps the value |
+| `Removed`         | a value with an `Owned` entry is still mine and no longer declared under its key                                      |
+| `Released`        | a record entry goes and the file stays: its value is not declared and was edited, deleted or seeded, or is part of a value of the user's that equals the declared one |
 | `Conflict(cause)` | the unit cannot be written                                                                                            |
 | `Forced(cause)`   | a value conflict written under force                                                                                  |
 
-Conflict causes split in two. Value conflicts are a foreign edit (the unit holds a value that is not mine and differs from the declared one), a foreign deletion (another writer deleted a recorded value), and an inner comment (an owned compound value to replace or remove holds a comment; in YAML only to remove, and in TOML to remove or to replace with a value of another kind). Structural conflicts are a duplicated identity, a parent holding a non-table value where a table is needed, a container of the wrong kind, and an unhashable current value.
+A conflict over a recorded value someone edited or deleted is reported under the key of its record entry. When the identity changed, that key can lie around the declared unit or inside it; a unit held back this way has no outcome of its own.
+
+Conflict causes split in two. Value conflicts are a foreign edit (the unit holds a value that is not mine and differs from the declared one), a foreign deletion (another writer deleted a recorded value the declaration has again), and an inner comment (an owned compound value to replace or remove holds a comment; in YAML only to remove, and in TOML to remove or to replace with a value of another kind). Structural conflicts are a duplicated identity, a parent holding a non-table value where a table is needed, a container of the wrong kind, and an unhashable current value.
 
 `Force::On` is a planning input that turns value conflicts into writes reported as `Forced(cause)`. Structural conflicts stay conflicts under force.
 
 `Force::Within` forces selectively. It maps target files to path prefixes, and a value conflict is forced only when its target's file is listed and its unit key starts with one of that file's prefixes. Files compare with `Target::file` by `PathBuf` equality, as `adopt` compares them; a listed file no target names fails `plan` with `PlanError::UnknownForceTarget`. A unit key reads as its segments through `UnitKey::segments`: map keys, keyed elements and, last, a set element's canonical JSON. `UnitKey::starts_with` and `Path::starts_with` compare segment by segment, and a `[]` after the first segment matches any one segment, so `mcpServers[].env` holds for `mcpServers.search.env` while `plugin` does not hold for `plugins[="lint"]`.
 
-`Force::Select` takes a predicate for what prefixes cannot express, such as exclusions, patterns or one cause only. `plan` calls it once per value conflict with the target's `Target::file`, the unit key and the cause, and forces exactly the conflicts it returns `true` for. Structural conflicts never reach it.
+`Force::Select` takes a predicate for what prefixes cannot express, such as exclusions, patterns or one cause only. `plan` calls it for each value conflict with the target's `Target::file`, the unit key and the cause, and forces exactly the conflicts it returns `true` for. Structural conflicts never reach it.
 
 ## Reading, planning, applying
 
@@ -92,13 +100,13 @@ An apply has three steps, and only the first and last touch the filesystem:
 
 ## Adopting values
 
-`adopt` takes a snapshot, one of its target files and a callback, and returns that target's record with the values the callback accepts recorded; it writes nothing. The callback sees the key and current value of every present unit the target's schema addresses, and every unit a scalar stands in the way of with that scalar, which it records in the unit's place so that a later plan builds the unit's container there. It answers `Some(Policy::Enforce)` to record the unit `Owned`, `Some(Policy::CreateOnly)` to record it `Seeded`, or `None` to leave it as the record has it. Entries for other units stay. An accepted unit's comment ending a line where its declaration ends that line with a comment is recorded as the tool's, so the next plan puts the declared comment in its place, and so is each declared comment the file holds above a value. A comment above a value that differs from the declared text stays the user's, and the declared comment goes above it. Adopting the same values again returns the same record.
+`adopt` takes a snapshot, one of its target files and a callback, and returns that target's record with the values the callback accepts recorded; it writes nothing. The callback sees the key and current value of every present unit the target's schema addresses, and every unit a scalar stands in the way of with that scalar, which it records in the unit's place so that a later plan builds the unit's container there. It answers `Some(Policy::Enforce)` to record the unit `Owned`, `Some(Policy::CreateOnly)` to record it `Seeded`, or `None` to leave it as the record has it. Entries for other units stay, except those inside an accepted value, which its entry covers. An accepted unit's comment ending a line where its declaration ends that line with a comment is recorded as the tool's, so the next plan puts the declared comment in its place, and so is each declared comment the file holds above a value. A comment above a value that differs from the declared text stays the user's, and the declared comment goes above it. Adopting the same values again returns the same record.
 
 A later plan over the adopted record treats an `Owned` unit as mine while the file holds the adopted value: `Unchanged` when it matches the declaration, a foreign edit once the user changes it. `adopt` fails when no target names the file or an accepted value has no canonical projection.
 
 ## Formats
 
-TOML and JSONC are edited in place: comments and formatting outside the changed units stay. A created unit is appended at the end of its parent in the style of its siblings, with missing parents created the same way; a removed unit's comments stay: in TOML the lines above it and the comment ending its line move to the next key, else above the next table header, else to the end of the document, and in JSONC they stay where they were, the previous member giving up its comma when the last member goes. A replaced TOML table or list is merged entry by entry: a key or position both values hold keeps its comments and formatting. Lists merge by position, so inserting or removing an element moves comments onto its neighbours. A TOML table replaced by another kind of value carries its header comments onto it, and an array of tables replaced by an empty list or a list of values carries every comment inside it above the new value. A parent the tool created goes once removals empty it, unless a comment sits inside it or on its own line or the same plan writes into it; any other parent emptied by removal stays.
+TOML and JSONC are edited in place: comments and formatting outside the changed units stay. A created unit is appended at the end of its parent in the style of its siblings, with missing parents created the same way; a removed unit's comments stay: in TOML the lines above it and the comment ending its line move to the next key, else above the next table header, else to the end of the document, and in JSONC they stay where they were, the previous member giving up its comma when the last member goes. A replaced TOML table or list is merged entry by entry: a key or position both values hold keeps its comments and formatting. Lists merge by position, so inserting or removing an element moves comments onto its neighbours. A TOML table replaced by another kind of value carries its header comments onto it, and an array of tables replaced by an empty list or a list of values carries every comment inside it above the new value; one that gets an element that is no table becomes a list of inline tables in the same way. A parent the tool created goes once removals empty it, unless a comment sits inside it or on its own line or the same plan writes into it; any other parent emptied by removal stays.
 
 YAML follows the 1.2 core schema, so timestamps are strings. A YAML target with anchors, aliases, tags, duplicate keys or several documents fails `read`. Other YAML targets are rebuilt with only owned units changed in value. Untouched scalars keep their source text, a block scalar's body re-indented to its new place; indentation and blank lines are normalized, and flow collections are written in block style. Comments are kept: a comment on its own line stays above the key or element after it, and a comment ending a line stays at the end of that key's or element's line. A removed unit's comments move above the next key or element, else below the previous one, else below its parent. A replaced compound value keeps the comments inside it: a key keeps its comments, a list element keeps those of an equal element it replaces, else of the element at its position, and the comments of what the new value drops move like a removed unit's.
 
@@ -111,10 +119,9 @@ A declaration fails `read` when its format cannot hold a value: null in TOML, a 
 meros never stores records, takes locks or finds configuration. The caller:
 
 - stores the record each apply returns, per target, and passes it back on the next run; a record with a missing or unknown scheme counts as no record and is reported as a `RecordSchemeUnknown` notice;
-- serializes runs against the same files, for example with a lock: meros detects a file that changed since it was read, but takes no lock;
-- keeps the schema it last applied for each file. Retiring a file is an apply with that schema and an empty declaration: units with an `Owned` entry that are still mine are removed, the rest are released.
+- serializes runs against the same files, for example with a lock: meros detects a file that changed since it was read, but takes no lock.
 
-Ejecting a unit is dropping its entry from the record.
+Retiring a file is an apply with an empty declaration, under any schema: values with an `Owned` entry that are still mine are removed, the rest are released. Ejecting a unit is dropping its entry from the record.
 
 ## Example
 

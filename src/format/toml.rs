@@ -489,8 +489,7 @@ fn merge(document: &mut DocumentMut, at: &[Step], value: &Value) -> Option<()> {
 }
 
 fn replace(document: &mut Item, at: &[Step], value: &Value) -> Option<()> {
-    let item = locate(document, at)?;
-    let (leading, ending) = match (&mut *item, value) {
+    match (locate(document, at)?, value) {
         (Item::Table(table), Value::Map(members)) => {
             table.clear();
             fill(table, members)?;
@@ -498,13 +497,11 @@ fn replace(document: &mut Item, at: &[Step], value: &Value) -> Option<()> {
                 table.set_implicit(false);
                 table.set_dotted(false);
             }
-            return Some(());
         }
         (Item::Value(old), _) => {
             let decor = old.decor().clone();
             *old = encode(value)?;
             *old.decor_mut() = decor;
-            return Some(());
         }
         (Item::ArrayOfTables(old), Value::List(elements))
             if !elements.is_empty()
@@ -513,9 +510,17 @@ fn replace(document: &mut Item, at: &[Step], value: &Value) -> Option<()> {
                     .all(|element| matches!(element, Value::Map(_))) =>
         {
             *old = tables(old.get(0), elements)?;
-            return Some(());
         }
-        (Item::Table(table), _) => {
+        _ => return represent(document, at, header(value)?),
+    }
+    Some(())
+}
+
+/// Puts `replaced` in the place of the table or array of tables at `at`, under its comments.
+fn represent(document: &mut Item, at: &[Step], mut replaced: Item) -> Option<()> {
+    let item = locate(document, at)?;
+    let (leading, ending) = match &*item {
+        Item::Table(table) => {
             let mut leading = comments(table.decor());
             entry_comments(table, &mut leading);
             (
@@ -523,7 +528,7 @@ fn replace(document: &mut Item, at: &[Step], value: &Value) -> Option<()> {
                 trailing(text(table.decor().suffix())).map(str::to_owned),
             )
         }
-        (Item::ArrayOfTables(old), _) => {
+        Item::ArrayOfTables(old) => {
             let mut leading = String::new();
             for (index, table) in old.iter().enumerate() {
                 if index == 0 {
@@ -536,13 +541,12 @@ fn replace(document: &mut Item, at: &[Step], value: &Value) -> Option<()> {
             }
             (leading, None)
         }
-        (Item::None, _) => return None,
+        Item::Value(_) | Item::None => return None,
     };
     // The value changes representation, so its key takes the default spacing.
     let Some((Step::Key(key), parents)) = at.split_last() else {
         return None;
     };
-    let mut replaced = header(value)?;
     let line = match &mut replaced {
         Item::Table(table) => {
             prepend(table.decor_mut(), &leading);
@@ -586,8 +590,22 @@ fn tables(first: Option<&Table>, elements: &[Value]) -> Option<ArrayOfTables> {
     Some(tables)
 }
 
+/// Turns an array of tables at `at` into an array of inline tables, which takes any value.
+fn inline(document: &mut Item, at: &[Step]) -> Option<()> {
+    match locate(document, at) {
+        Some(item @ Item::ArrayOfTables(_)) => {
+            let (held, _) = Reader::default().item(item);
+            represent(document, at, header(&held)?)
+        }
+        _ => Some(()),
+    }
+}
+
 fn create(document: &mut Item, at: &[Step], value: &Value) -> Option<()> {
     let (last, parents) = at.split_last()?;
+    if matches!(last, Step::Index(_)) && !matches!(value, Value::Map(_)) {
+        inline(document, parents)?;
+    }
     let mut parent = document;
     for (depth, step) in parents.iter().enumerate() {
         parent = container(parent, step, vacant(&at[depth + 1..], value))?;

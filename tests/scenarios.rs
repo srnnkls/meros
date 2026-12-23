@@ -317,7 +317,7 @@ fn ac7_toml_replace_and_remove_keep_every_comment_outside_the_changed_values() {
 }
 
 #[test]
-fn ac8_entry_of_a_path_switched_from_atomic_to_set_is_released() {
+fn ac8_a_value_switched_from_atomic_to_set_stays_the_tools() {
     let file = scratch("ac8").join("a.toml");
     let declaration = || enforce([("tools", list([text("a")]))]);
     let atomic = applied(toml(&file, declaration(), Record::default()));
@@ -336,8 +336,12 @@ fn ac8_entry_of_a_path_switched_from_atomic_to_set_is_released() {
     );
     assert_eq!(plan.documents().count(), 0);
     let result = meros::apply(plan).unwrap().targets.remove(0);
-    assert_eq!(result.outcomes.get(&key("tools")), Some(&Outcome::Released));
-    assert!(!result.record.entries.contains_key(&key("tools")));
+    let element = key(r#"tools[="a"]"#);
+    assert_eq!(
+        result.outcomes,
+        BTreeMap::from([(element.clone(), Outcome::Unchanged)])
+    );
+    assert!(result.record.entries.keys().eq([&element]));
     assert_eq!(bytes(&file), written);
 }
 
@@ -828,7 +832,7 @@ fn ac26_release_only_target_writes_nothing_and_drops_the_entry() {
 }
 
 #[test]
-fn ac27_refined_keyed_element_left_with_only_its_identity_is_removed() {
+fn ac27_a_created_keyed_element_left_with_only_its_identity_is_removed() {
     let file = scratch("ac27").join("a.toml");
     let black = "[[repos]]\nid = \"black\"\n";
     fs::write(
@@ -836,9 +840,12 @@ fn ac27_refined_keyed_element_left_with_only_its_identity_is_removed() {
         format!("[[repos]]\nid = \"ruff\"\nargs = [\"--fix\"]\n\n{black}"),
     )
     .unwrap();
-    let owned = record(&json!({
-        "repos[id=\"ruff\"].args[=\"--fix\"]": { "owned": hash("\"--fix\"") },
-    }));
+    let owned = Record {
+        containers: [key("repos[id=\"ruff\"]"), key("repos[id=\"ruff\"].args")].into(),
+        ..record(&json!({
+            "repos[id=\"ruff\"].args[=\"--fix\"]": { "owned": hash("\"--fix\"") },
+        }))
+    };
 
     let result = applied(target(
         &file,

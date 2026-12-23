@@ -101,6 +101,13 @@ impl Within {
             Self::Index(index) => Step::Index(*index),
         }
     }
+
+    pub(crate) fn of(step: &Step) -> Self {
+        match step {
+            Step::Key(key) => Self::Key(key.clone()),
+            Step::Index(index) => Self::Index(*index),
+        }
+    }
 }
 
 /// The comments inside the part of a value that `step` leads to, relative to that part.
