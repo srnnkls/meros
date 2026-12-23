@@ -2,9 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
 use jsonc_parser::ParseOptions;
-use jsonc_parser::cst::{
-    CstContainerNode, CstInputValue, CstLeafNode, CstNode, CstObject, CstRootNode,
-};
+use jsonc_parser::cst::{CstContainerNode, CstInputValue, CstLeafNode, CstNode, CstRootNode};
 use serde_json::{Number, Value as Json};
 
 use super::{Document, Edit, Notes, Step, body};
@@ -374,51 +372,64 @@ fn append(
     step: &Step,
     value: CstInputValue,
 ) -> Option<String> {
+    if let Some(text) = append_on_line(root, parent, step, &value) {
+        return Some(text);
+    }
     match step {
-        Step::Key(key) => {
-            let object = parent.as_object()?;
-            if let Some(text) = append_on_line(root, &object, key, &value) {
-                return Some(text);
-            }
-            drop(object.append(key, value));
-        }
+        Step::Key(key) => drop(parent.as_object()?.append(key, value)),
         Step::Index(_) => drop(parent.as_array()?.append(value)),
     }
     Some(root.to_string())
 }
 
-/// The text of `root` with a member appended on the line of `object`, in the spacing of
-/// its last members; `None` when `object` is empty or spans several lines, which
-/// `CstObject::append` handles.
+/// The text of `root` with a member or element appended on the line of `parent`, in the spacing
+/// of its last ones; `None` when `parent` is empty or spans several lines, which `append` of
+/// `CstObject` and `CstArray` handles.
 fn append_on_line(
     root: &CstRootNode,
-    object: &CstObject,
-    key: &str,
+    parent: &CstNode,
+    step: &Step,
     value: &CstInputValue,
 ) -> Option<String> {
-    if object.children().iter().any(CstNode::is_newline) {
+    let (members, lines): (Vec<CstNode>, bool) = match step {
+        Step::Key(_) => {
+            let object = parent.as_object()?;
+            let lines = object.children().iter().any(CstNode::is_newline);
+            let members = object.properties().into_iter().map(CstNode::from);
+            (members.collect(), lines)
+        }
+        Step::Index(_) => {
+            let lines = parent.to_string().contains('\n');
+            (parent.as_array()?.elements(), lines)
+        }
+    };
+    if lines {
         return None;
     }
-    let members = object.properties();
     let (last, earlier) = members.split_last()?;
-    let colon: String = last
-        .children()
-        .iter()
-        .skip(1)
-        .take_while(|part| part.is_trivia() || part.is_token())
-        .map(ToString::to_string)
-        .collect();
+    let name = match step {
+        Step::Key(key) => {
+            let colon: String = last
+                .children()
+                .iter()
+                .skip(1)
+                .take_while(|part| part.is_trivia() || part.is_token())
+                .map(ToString::to_string)
+                .collect();
+            format!("{}{colon}", Json::from(key.as_str()))
+        }
+        Step::Index(_) => String::new(),
+    };
     let space = earlier
         .last()
         .and_then(|previous| previous.trailing_comma()?.next_sibling()?.as_whitespace())
         .map_or_else(|| " ".to_owned(), |space| space.value());
-    let member = format!("{}{colon}{}", Json::from(key), inline(value));
+    let member = format!("{name}{}", inline(value));
     let (position, inserted) = if let Some(comma) = last.trailing_comma() {
         (offset(&comma.into()) + 1, format!("{space}{member},"))
     } else {
-        let last = CstNode::from(last.clone());
         (
-            offset(&last) + last.to_string().len(),
+            offset(last) + last.to_string().len(),
             format!(",{space}{member}"),
         )
     };
@@ -466,11 +477,25 @@ fn offset(node: &CstNode) -> usize {
 
 fn remove(root: &CstRootNode, at: &[Step]) -> Option<String> {
     let node = member(root, at)?;
-    if let Some(text) = remove_keeping_comments(root, &node) {
+    if let Some(text) = remove_keeping_comments(root, &node).or_else(|| remove_on_line(root, &node))
+    {
         return Some(text);
     }
     node.remove();
     Some(root.to_string())
+}
+
+/// The text of `root` without `node`, its comma and the space up to the next member on its line,
+/// of which `CstNode::remove` would leave the space; `None` when none follows there.
+fn remove_on_line(root: &CstRootNode, node: &CstNode) -> Option<String> {
+    let comma = CstNode::from(node.trailing_comma()?);
+    let next = comma.next_siblings().find(|part| !part.is_whitespace())?;
+    if next.is_trivia() || next.is_token() {
+        return None;
+    }
+    let mut text = root.to_string();
+    text.replace_range(offset(node)..offset(&next), "");
+    Some(text)
 }
 
 /// The text of `root` without `node` and its comma when a comment shares its line, which
@@ -931,6 +956,59 @@ mod tests {
             ),
             r#"{"a": 1, "b": 1}"#,
         );
+    }
+
+    #[test]
+    fn edits_of_a_list_or_object_on_one_line_leave_it_on_one_line() {
+        let list = |index| element(&["x"], index);
+        let table = map([("id", text("a")), ("n", Value::Integer(1))]);
+        let append = |index, value: &Value| Edit::Create {
+            at: list(index),
+            value: value.clone(),
+        };
+        let remove = |at| Edit::Remove { at };
+        for (source, edits, output) in [
+            (
+                r#"{"x": ["a", "b", "c"]}"#,
+                vec![remove(list(0))],
+                r#"{"x": ["b", "c"]}"#,
+            ),
+            (
+                r#"{"x": [ "a", "b", "c" ]}"#,
+                vec![remove(list(0)), remove(list(1))],
+                r#"{"x": [ "c" ]}"#,
+            ),
+            (
+                r#"{"x": ["a", "b", "c"]}"#,
+                vec![remove(list(1)), remove(list(2))],
+                r#"{"x": ["a"]}"#,
+            ),
+            (
+                r#"{"x": 1, "y": 2}"#,
+                vec![remove(at(&["x"]))],
+                r#"{"y": 2}"#,
+            ),
+            (
+                r#"{"x": ["a", "b"]}"#,
+                vec![append(2, &table)],
+                r#"{"x": ["a", "b", { "id": "a", "n": 1 }]}"#,
+            ),
+            (
+                r#"{"x": ["a","b",]}"#,
+                vec![append(2, &table)],
+                r#"{"x": ["a","b", { "id": "a", "n": 1 },]}"#,
+            ),
+            (
+                r#"{"x": ["a", "b"]}"#,
+                vec![append(2, &table), remove(list(0)), remove(list(1))],
+                r#"{"x": [{ "id": "a", "n": 1 }]}"#,
+            ),
+        ] {
+            assert_eq!(edited(source, &edits), output, "{source}");
+        }
+        let table_over_lines = "{\"x\": [{\n  \"id\": \"b\"\n}]}";
+        let appended = edited(table_over_lines, &[append(1, &table)]);
+        assert!(appended.contains("\"n\": 1\n"), "{appended}");
     }
 
     #[test]
