@@ -30,7 +30,7 @@ In Rust, `toml_edit` and `jsonc-parser` edit TOML and JSON/JSONC in place with c
 
 Inputs per file: the document, the declared units (path → desired value, policy), the schema (identity per path) and the previous record. Paths follow taxis's grammar: keys and `[field=literal]` selectors, no indexes. The caller stores the record and serializes runs.
 
-1. Units come from the current schema only; a record entry that is no longer a unit is dropped and reported released.
+1. Declared units come from the current schema; a record entry finds its value by its own key, whatever the schema says by now (`docs/identity-change-study.md`).
 2. A unit is mine iff the record has an entry for it and the current value hashes to it. Absent recorded units and unrecorded units are not mine.
 3. A duplicated identity makes every unit with that identity not mine; meros never removes one copy of several.
 4. Declared, `enforce`: equal to desired → nothing written, an equal value someone else set stays unrecorded; mine → replace; unrecorded and absent → create; otherwise conflict.
@@ -54,7 +54,7 @@ Formats on day one: TOML and JSON/JSONC in place; YAML refused when it has comme
 | Owned set element edited | duplicated | conflict |
 | `1.0` vs `1` in JSON | conflict | equal |
 | Comments outside owned values | conflict; force drops them | kept |
-| Identity change | undefined | old entries released |
+| Identity change | undefined | what the tool wrote makes room for the new declaration |
 
 ## Costs
 

@@ -100,7 +100,7 @@ meros joins the two halves the field built separately: in-place editors that ver
 4. A lossless YAML CST, if one passes meros's YAML scenarios.
 5. Enforcing a value an app rewrites into its own form; `CreateOnly` already covers values seeded once.
 6. Composite keys, each key field required or defaulted.
-7. Owned map to list changes, and an adopted container becoming atomic, still conflict.
+7. Closed for values the tool wrote, open for adopted containers (`docs/identity-change-study.md`).
 8. Identity by part of a string, the compare-then-rename window, and `-0.0` and datetime spellings in a future hash scheme.
 9. A lock shared by independent tools.
 
