@@ -6,10 +6,13 @@ use std::sync::Arc;
 use crate::comment::{Comment, Slot, Within};
 use crate::error::PlanError;
 use crate::format::{self, Document, Edit, Format, Notes, Step};
-use crate::path::{Literal, Path, Segment};
+use crate::ledger::{Ledger, Loss, Lost, names};
+use crate::locate::{
+    Located, empty, identified, in_list, insert, locate, positions, value_at, within,
+};
+use crate::path::{Path, Segment};
 use crate::record::{Entry, Record, Scheme};
-use crate::schema::{Identity, Schema};
-use crate::unit::{Current, Declared, Policy, Unit, UnitKey, derive, element_key, identify};
+use crate::unit::{Current, Declared, Policy, Unit, UnitKey, derive};
 use crate::value::{Value, canonical_hash, canonical_json};
 use crate::{FileState, Snapshot, TargetSnapshot};
 
@@ -73,7 +76,7 @@ pub enum Cause {
 /// A unit that cannot be written, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conflict {
-    /// The conflicting unit.
+    /// The conflicting unit, or the recorded value it would bring back.
     pub unit: UnitKey,
     /// Why it conflicts.
     pub cause: Cause,
@@ -85,7 +88,7 @@ pub enum Outcome {
     /// The unit's value stays as it is; its record entry is kept only while
     /// the unit is mine or seeded.
     Unchanged,
-    /// The unit is written where nothing was.
+    /// The unit is written where nothing was, or in the place of another value of the tool's.
     Created,
     /// The unit's owned value is replaced.
     Replaced,
@@ -224,16 +227,8 @@ fn plan_target(read: &TargetSnapshot, force: &Force) -> Result<TargetPlan, PlanE
 
     let units = derive(&target.schema, &target.declaration, document, target.format);
     let forcing = Forcing::of(force, &target.file);
-    let mut planner = Planner::new(document, target.format, forcing, recorded);
-    for unit in &units {
-        let entry = recorded.entries.get(&unit.key).copied();
-        planner.unit(unit, entry);
-    }
-    for (key, entry) in &recorded.entries {
-        if units.iter().all(|unit| unit.key != *key) {
-            planner.recorded(key, *entry, &target.schema, &units);
-        }
-    }
+    let mut planner = Planner::new(document, target.format, forcing, recorded, &units);
+    planner.plan();
 
     let mut edits = planner.edits();
     if planner.candidates.iter().any(|candidate| candidate.fresh) {
@@ -297,116 +292,43 @@ fn plan_target(read: &TargetSnapshot, force: &Force) -> Result<TargetPlan, PlanE
     })
 }
 
-/// Whether `segment` selects an element of a list.
-fn in_list(segment: &Segment) -> bool {
-    !matches!(segment, Segment::Key(_))
+/// What the document holds at a declared unit once the tool's own values are out of the way.
+enum Place<'a> {
+    Free,
+    Mine(&'a Value),
+    Foreign(&'a Value),
+    /// Writing the unit would undo what someone did to these recorded values.
+    Lost(Vec<Undone<'a>>),
+    Blocked(Cause),
 }
 
-/// Whether `segment` selects `element` of a list.
-fn selects(segment: &Segment, element: &Value, format: Format) -> bool {
-    match segment {
-        Segment::Select { field, literal } => identify(element, field).as_ref() == Some(literal),
-        Segment::Element(json) => element_key(element, format).as_ref() == Some(json),
-        Segment::Key(_) | Segment::Any => false,
-    }
+/// A recorded value someone deleted or edited.
+#[derive(Clone, Copy)]
+struct Undone<'a> {
+    key: &'a UnitKey,
+    entry: Entry,
+    cause: ValueCause,
 }
 
-/// Where a unit's segments lead in a document.
-enum Located<'a> {
-    Present(Vec<Step>, &'a Value),
-    /// The first `found` segments lead to `steps`; `length` is the list the next segment
-    /// selects in.
-    Missing {
-        steps: Vec<Step>,
-        found: usize,
-        length: usize,
-    },
-    Duplicated,
+/// A lost value with what writing it again would touch.
+struct Gone<'a> {
+    undone: Undone<'a>,
+    /// Where the document holds the edited value.
+    edited: Option<Vec<Step>>,
+    /// Where the declaration has the value.
+    wanted: Vec<Vec<Step>>,
 }
 
-fn locate<'a>(root: &'a Value, segments: &[Segment], format: Format) -> Located<'a> {
-    let mut node = root;
-    let mut steps = Vec::new();
-    for (found, segment) in segments.iter().enumerate() {
-        let next = match (segment, node) {
-            (Segment::Key(key), Value::Map(members)) => members
-                .get(key)
-                .map(|member| (Step::Key(key.clone()), member)),
-            (Segment::Select { .. } | Segment::Element(_), Value::List(elements)) => {
-                let mut matching = elements
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, element)| selects(segment, element, format));
-                match (matching.next(), matching.next()) {
-                    (Some(_), Some(_)) => return Located::Duplicated,
-                    (first, _) => first.map(|(index, element)| (Step::Index(index), element)),
-                }
-            }
-            _ => None,
-        };
-        let Some((step, value)) = next else {
-            let length = match node {
-                Value::List(elements) => elements.len(),
-                _ => 0,
-            };
-            return Located::Missing {
-                steps,
-                found,
-                length,
-            };
-        };
-        steps.push(step);
-        node = value;
-    }
-    Located::Present(steps, node)
+/// What to write at a unit, with the outcomes to report and the entries to record.
+struct Decision<'a> {
+    outcomes: Vec<Decided<'a>>,
+    write: Option<Value>,
 }
 
-/// Whether a record entry outside the derived units is an atomic unit of the current schema:
-/// neither a container, nor inside one other than through a refined element or member.
-fn atomic(segments: &[Segment], schema: &Schema) -> bool {
-    let mut form: Vec<Segment> = Vec::new();
-    for segment in segments {
-        let identity = schema
-            .entries
-            .iter()
-            .find(|(path, _)| path.segments == form)
-            .map(|(_, identity)| identity);
-        match (segment, identity) {
-            (Segment::Key(key), Some(Identity::Members))
-                if !schema.names_member(
-                    &[form.as_slice(), &[Segment::Key(key.clone())]].concat(),
-                    &Identity::Members,
-                ) =>
-            {
-                form.push(Segment::Any);
-            }
-            (Segment::Select { field, .. }, Some(Identity::Keyed(keyed))) if field == keyed => {
-                form.push(Segment::Any);
-            }
-            (Segment::Key(key), _) => form.push(Segment::Key(key.clone())),
-            _ => return false,
-        }
-    }
-    form.last() != Some(&Segment::Any)
-        && !schema.entries.iter().any(|(path, _)| {
-            path.segments.starts_with(&form)
-                || (form.starts_with(&path.segments)
-                    && form.get(path.segments.len()) != Some(&Segment::Any))
-        })
-}
-
-/// A write a decision asks for.
-enum Write {
-    Replace(Value),
-    Create(Value),
-    Remove,
-}
-
-#[derive(Default)]
-struct Decision {
-    outcome: Option<Outcome>,
+struct Decided<'a> {
+    key: &'a UnitKey,
+    outcome: Outcome,
     entry: Option<Entry>,
-    write: Option<Write>,
 }
 
 /// Fails when `force` selects a file no target in `snapshot` names.
@@ -459,162 +381,135 @@ impl<'a> Forcing<'a> {
     }
 }
 
-/// One unit's inputs to the decision table.
+/// One declared unit's inputs to the decision table.
 struct Decide<'a> {
-    unit: &'a Unit,
+    key: &'a UnitKey,
+    declared: &'a Declared,
+    place: Place<'a>,
     entry: Option<Entry>,
+    /// Whether writing the unit loses a comment the tool does not own.
     commented: bool,
-    /// Whether the value in the unit's place is one the tool wrote when the unit had another
-    /// shape: a container of its recorded units, or a scalar it recorded above the unit.
-    reshaped: bool,
     force: Forcing<'a>,
     format: Format,
 }
 
-impl Decide<'_> {
-    fn hash(&self, value: &Value) -> Option<[u8; 32]> {
-        canonical_hash(value, self.format).ok()
+impl<'a> Decide<'a> {
+    fn decide(&self) -> Decision<'a> {
+        let hash = canonical_hash(&self.declared.value, self.format).ok();
+        match (&self.declared.policy, self.entry, hash) {
+            (Policy::CreateOnly, Some(entry), _) => self.unchanged(Some(entry)),
+            (Policy::CreateOnly, None, hash) => self.create_only(hash),
+            (Policy::Enforce, _, Some(desired)) => self.enforce(desired),
+            (Policy::Enforce, _, None) => self.conflict(Cause::Unhashable),
+        }
     }
 
-    fn mine(&self) -> bool {
-        match (&self.entry, &self.unit.current) {
-            (Some(entry), Current::Present(value)) => {
-                self.hash(value).as_ref() == Some(entry.hash())
+    fn create_only(&self, desired: Option<[u8; 32]>) -> Decision<'a> {
+        let seeded = |hash| Entry::Seeded { hash };
+        match (&self.place, desired) {
+            (Place::Free, Some(hash)) => self.create(seeded(hash)),
+            (Place::Free, None) => self.conflict(Cause::Unhashable),
+            (Place::Mine(held), _) => {
+                self.unchanged(canonical_hash(held, self.format).ok().map(seeded))
             }
-            (None, Current::Present(_)) => self.reshaped,
-            _ => false,
-        }
-    }
-
-    fn decide(&self) -> Decision {
-        match &self.unit.declared {
-            None => self.undeclared(),
-            Some(Declared {
-                value,
-                policy: Policy::CreateOnly,
-                ..
-            }) => self.create_only(value),
-            Some(Declared {
-                value,
-                policy: Policy::Enforce,
-                ..
-            }) => self.enforce(value),
-        }
-    }
-
-    fn undeclared(&self) -> Decision {
-        match self.entry {
-            None => Decision::default(),
-            Some(Entry::Owned { .. }) if self.mine() => {
-                if self.commented {
-                    self.value_conflict(ValueCause::InnerComment, Write::Remove, None)
-                } else {
-                    decision(Outcome::Removed, None, Some(Write::Remove))
-                }
+            (Place::Lost(undone), _) => {
+                self.unchanged(undone.first().map(|undone| seeded(*undone.entry.hash())))
             }
-            Some(_) => decision(Outcome::Released, None, None),
+            (Place::Foreign(_) | Place::Blocked(Cause::Duplicate), _) => self.unchanged(None),
+            (Place::Blocked(cause), _) => self.conflict(*cause),
         }
     }
 
-    fn create_only(&self, value: &Value) -> Decision {
-        if let Some(entry) = self.entry {
-            let seeded = Entry::Seeded {
-                hash: *entry.hash(),
-            };
-            return decision(Outcome::Unchanged, Some(seeded), None);
-        }
-        match &self.unit.current {
-            Current::Absent => match self.hash(value) {
-                Some(hash) => decision(
-                    Outcome::Created,
-                    Some(Entry::Seeded { hash }),
-                    Some(Write::Create(value.clone())),
-                ),
-                None => self.conflict(Cause::Unhashable),
-            },
-            Current::UnderScalar => self.conflict(Cause::ScalarParent),
-            Current::InWrongContainer => self.conflict(Cause::WrongContainerKind),
-            Current::Present(_) | Current::Duplicated => decision(Outcome::Unchanged, None, None),
-        }
-    }
-
-    fn enforce(&self, value: &Value) -> Decision {
-        let Some(desired) = self.hash(value) else {
-            return self.conflict(Cause::Unhashable);
+    fn enforce(&self, desired: [u8; 32]) -> Decision<'a> {
+        let owned = Entry::Owned { hash: desired };
+        let (held, mine) = match &self.place {
+            Place::Free => return self.create(owned),
+            Place::Lost(undone) => return self.undo(undone, owned),
+            Place::Blocked(cause) => return self.conflict(*cause),
+            Place::Mine(held) => (held, true),
+            Place::Foreign(held) => (held, false),
         };
-        let owned = Some(Entry::Owned { hash: desired });
-        match &self.unit.current {
-            Current::Duplicated => self.conflict(Cause::Duplicate),
-            Current::UnderScalar | Current::InWrongContainer if self.reshaped => {
-                decision(Outcome::Created, owned, Some(Write::Create(value.clone())))
-            }
-            Current::UnderScalar => self.conflict(Cause::ScalarParent),
-            Current::InWrongContainer => self.conflict(Cause::WrongContainerKind),
-            Current::Present(current) => match self.hash(current) {
-                None => self.conflict(Cause::Unhashable),
-                Some(hash) if hash == desired => {
-                    let entry = self.mine().then_some(Entry::Owned { hash });
-                    decision(Outcome::Unchanged, entry, None)
-                }
-                Some(_) => {
-                    let replace = Write::Replace(value.clone());
-                    let commented =
-                        self.commented && !self.format.keeps_inner_comments(current, value);
-                    match (self.mine(), commented) {
-                        (true, false) => decision(Outcome::Replaced, owned, Some(replace)),
-                        (true, true) => {
-                            self.value_conflict(ValueCause::InnerComment, replace, owned)
-                        }
-                        (false, _) => self.value_conflict(ValueCause::ForeignEdit, replace, owned),
-                    }
-                }
-            },
-            Current::Absent => {
-                let create = Write::Create(value.clone());
-                if self.entry.is_some() {
-                    self.value_conflict(ValueCause::ForeignDeletion, create, owned)
-                } else {
-                    decision(Outcome::Created, owned, Some(create))
-                }
-            }
+        match canonical_hash(held, self.format) {
+            Err(_) => self.conflict(Cause::Unhashable),
+            Ok(hash) if hash == desired => self.unchanged(mine.then_some(owned)),
+            Ok(_) if !mine => self.value_conflict(ValueCause::ForeignEdit, owned),
+            Ok(_) if self.commented => self.value_conflict(ValueCause::InnerComment, owned),
+            Ok(_) => self.written(Outcome::Replaced, owned),
         }
     }
 
-    /// A conflict keeps the unit's entry under the kind its current policy gives it.
-    fn conflict(&self, cause: Cause) -> Decision {
-        let entry = self.entry.map(|entry| match self.unit.declared {
-            Some(Declared {
-                policy: Policy::CreateOnly,
-                ..
-            }) => Entry::Seeded {
-                hash: *entry.hash(),
-            },
-            _ => Entry::Owned {
-                hash: *entry.hash(),
-            },
-        });
-        let conflict = Conflict {
-            unit: self.unit.key.clone(),
-            cause,
-        };
-        decision(Outcome::Conflict(conflict), entry, None)
+    fn create(&self, entry: Entry) -> Decision<'a> {
+        if self.commented {
+            self.value_conflict(ValueCause::InnerComment, entry)
+        } else {
+            self.written(Outcome::Created, entry)
+        }
     }
 
-    fn value_conflict(&self, cause: ValueCause, write: Write, written: Option<Entry>) -> Decision {
-        if self.force.forces(&self.unit.key, cause) {
-            decision(Outcome::Forced(cause), written, Some(write))
+    fn unchanged(&self, entry: Option<Entry>) -> Decision<'a> {
+        self.decided(Outcome::Unchanged, entry, None)
+    }
+
+    fn written(&self, outcome: Outcome, entry: Entry) -> Decision<'a> {
+        self.decided(outcome, Some(entry), Some(self.declared.value.clone()))
+    }
+
+    fn conflict(&self, cause: Cause) -> Decision<'a> {
+        self.decided(conflict(self.key, cause), self.entry, None)
+    }
+
+    fn value_conflict(&self, cause: ValueCause, written: Entry) -> Decision<'a> {
+        if self.force.forces(self.key, cause) {
+            self.written(Outcome::Forced(cause), written)
         } else {
             self.conflict(Cause::Value(cause))
         }
     }
+
+    /// Conflicts under the key of each value the unit would bring back, unless force has it.
+    fn undo(&self, undone: &[Undone<'a>], written: Entry) -> Decision<'a> {
+        let outcomes: Vec<Decided<'a>> = undone
+            .iter()
+            .filter(|undone| !self.force.forces(undone.key, undone.cause))
+            .map(|undone| Decided {
+                key: undone.key,
+                outcome: conflict(undone.key, Cause::Value(undone.cause)),
+                entry: Some(undone.entry),
+            })
+            .collect();
+        match undone.first() {
+            Some(first) if outcomes.is_empty() => {
+                self.written(Outcome::Forced(first.cause), written)
+            }
+            _ => Decision {
+                outcomes,
+                write: None,
+            },
+        }
+    }
+
+    fn decided(
+        &self,
+        outcome: Outcome,
+        entry: Option<Entry>,
+        write: Option<Value>,
+    ) -> Decision<'a> {
+        Decision {
+            outcomes: vec![Decided {
+                key: self.key,
+                outcome,
+                entry,
+            }],
+            write,
+        }
+    }
 }
 
-fn decision(outcome: Outcome, entry: Option<Entry>, write: Option<Write>) -> Decision {
-    Decision {
-        outcome: Some(outcome),
-        entry,
-        write,
-    }
+fn conflict(key: &UnitKey, cause: Cause) -> Outcome {
+    Outcome::Conflict(Conflict {
+        unit: key.clone(),
+        cause,
+    })
 }
 
 /// A declared comment of the unit at `key`, reached by `segments`; `fresh` when the tool did not
@@ -627,6 +522,13 @@ struct Candidate {
     edit: Option<usize>,
 }
 
+/// A recorded comment, at the position the value of its unit gives it.
+struct Note<'a> {
+    unit: &'a UnitKey,
+    at: Vec<Step>,
+    comment: &'a Comment,
+}
+
 /// A list element created with every unit planned inside it.
 struct NewElement {
     at: Vec<Step>,
@@ -634,25 +536,58 @@ struct NewElement {
     value: Value,
 }
 
+/// The positions the declaration keeps in the document as read.
+#[derive(Default)]
+struct Kept {
+    values: BTreeSet<Vec<Step>>,
+    /// The project's values that equal the declared ones.
+    theirs: BTreeSet<Vec<Step>>,
+    /// The identity fields of the elements around units.
+    identities: BTreeSet<Vec<Step>>,
+    /// The containers units are created in.
+    containers: BTreeSet<Vec<Step>>,
+}
+
+impl Kept {
+    fn covers(&self, at: &[Step]) -> bool {
+        self.identities.contains(at) || within_any(&self.values, at)
+    }
+
+    /// Whether something kept is at `at` or inside it.
+    fn reaches(&self, at: &[Step]) -> bool {
+        [&self.values, &self.containers].into_iter().any(|kept| {
+            kept.range(at.to_vec()..)
+                .next()
+                .is_some_and(|next| next.starts_with(at))
+        })
+    }
+}
+
 struct Planner<'a> {
     document: &'a Document,
     format: Format,
     force: Forcing<'a>,
-    recorded: &'a BTreeMap<UnitKey, Entry>,
+    units: &'a [Unit],
+    ledger: Ledger<'a>,
+    /// The declaration written into an empty document.
+    wanted: Value,
+    gone: Vec<Gone<'a>>,
+    recorded_comments: &'a BTreeMap<UnitKey, Vec<Comment>>,
+    notes: Vec<Note<'a>>,
     outcomes: BTreeMap<UnitKey, Outcome>,
     entries: BTreeMap<UnitKey, Entry>,
-    /// The comments the tool owned before this plan, by unit.
-    recorded_comments: &'a BTreeMap<UnitKey, Vec<Comment>>,
     /// The comments the tool owns after this plan, by unit: those someone took out while
     /// they stay declared, and those the written document holds as declared.
     comments: BTreeMap<UnitKey, Vec<Comment>>,
     /// The declared comments that the plan owns where the written document holds them.
     candidates: Vec<Candidate>,
     comment_edits: Vec<Edit>,
+    kept: Kept,
     replaces: Vec<(Vec<Step>, Value)>,
+    /// The containers built where a value of the tool's of another kind stands.
+    rebuilt: BTreeMap<Vec<Step>, Value>,
     creates: Vec<NewElement>,
-    removals: Vec<(Vec<Segment>, Vec<Step>)>,
-    /// The containers the tool created: those recorded, and those this plan creates.
+    removals: Vec<Vec<Step>>,
     created: BTreeSet<UnitKey>,
     unresolved: bool,
 }
@@ -663,127 +598,362 @@ impl<'a> Planner<'a> {
         format: Format,
         force: Forcing<'a>,
         recorded: &'a Record,
+        units: &'a [Unit],
     ) -> Self {
+        let mut policies = BTreeMap::new();
+        let mut wanted = Value::Map(BTreeMap::new());
+        for unit in units {
+            if let Some(declared) = &unit.declared {
+                policies.insert(&unit.key, &declared.policy);
+                insert(&mut wanted, unit.key.segments(), declared.value.clone());
+            }
+        }
+        let ledger = Ledger::read(recorded, &policies, document, format);
+        let gone = ledger
+            .lost()
+            .filter_map(|(key, lost)| gone(key, lost, &wanted, format))
+            .collect();
         Self {
             document,
             format,
             force,
-            recorded: &recorded.entries,
+            units,
+            ledger,
+            wanted,
+            gone,
+            recorded_comments: &recorded.comments,
+            notes: notes(&recorded.comments, document, format),
             outcomes: BTreeMap::new(),
             entries: BTreeMap::new(),
-            recorded_comments: &recorded.comments,
             comments: BTreeMap::new(),
             candidates: Vec::new(),
             comment_edits: Vec::new(),
+            kept: Kept::default(),
             replaces: Vec::new(),
+            rebuilt: BTreeMap::new(),
             creates: Vec::new(),
             removals: Vec::new(),
-            created: recorded.containers.clone(),
+            created: BTreeSet::new(),
             unresolved: false,
         }
     }
 
-    fn unit(&mut self, unit: &Unit, entry: Option<Entry>) {
-        let segments = unit.key.segments();
-        let located = locate(&self.document.value, segments, self.format);
-        let read = match &located {
-            Located::Present(steps, _) => Some(steps.clone()),
-            _ => None,
+    /// Writes the declaration into the document without what the tool wrote before.
+    fn plan(&mut self) {
+        let mut declared = BTreeSet::new();
+        for unit in self.units {
+            if let Some(value) = &unit.declared {
+                self.write_in(unit, value);
+                declared.insert(&unit.key);
+            }
+        }
+        self.take_out();
+        let theirs = self
+            .ledger
+            .owned()
+            .filter(|(_, standing)| within_any(&self.kept.theirs, &standing.at));
+        let released: Vec<&UnitKey> = self
+            .ledger
+            .released()
+            .chain(theirs.map(|(key, _)| key))
+            .filter(|key| !declared.contains(key))
+            .collect();
+        for key in released {
+            self.outcomes
+                .entry(key.clone())
+                .or_insert(Outcome::Released);
+        }
+    }
+
+    fn place(&self, unit: &'a Unit, located: &Located<'a>) -> Place<'a> {
+        let (at, held) = match located {
+            _ if matches!(unit.current, Current::Duplicated) => {
+                return Place::Blocked(Cause::Duplicate);
+            }
+            Located::Duplicated => return Place::Blocked(Cause::Duplicate),
+            Located::Present(at, held) => (at, Some(*held)),
+            Located::Missing { steps, .. } => (steps, None),
         };
-        let recorded = self.recorded_comments;
-        let owned = recorded.get(&unit.key).map_or(&[][..], Vec::as_slice);
-        let commented = read.as_ref().is_some_and(|steps| {
-            self.document.commented.contains(steps) && self.foreign_comment(steps, owned)
-        });
-        let reshaped = entry.is_none()
-            && match &located {
-                Located::Present(at, value) => self.recorded_within(&unit.key, segments, at, value),
-                Located::Missing { steps, found, .. }
-                    if matches!(
-                        unit.current,
-                        Current::UnderScalar | Current::InWrongContainer
-                    ) =>
-                {
-                    self.recorded_scalar(&segments[..*found], steps)
-                }
-                _ => false,
-            };
-        let decide = Decide {
-            unit,
-            entry,
+        let taken = self.ledger.takes(at);
+        match (held, &unit.current) {
+            (Some(held), _) if self.ledger.stands(&unit.key) => Place::Mine(held),
+            (Some(held), _) if !taken => Place::Foreign(held),
+            (None, Current::UnderScalar) if !taken => Place::Blocked(Cause::ScalarParent),
+            (None, Current::InWrongContainer) if !taken => {
+                Place::Blocked(Cause::WrongContainerKind)
+            }
+            _ => match (self.undone(&unit.key, at), held) {
+                (undone, _) if !undone.is_empty() => Place::Lost(undone),
+                (_, Some(held)) => Place::Mine(held),
+                (_, None) => Place::Free,
+            },
+        }
+    }
+
+    /// The lost values that writing the unit at `key` at or below `at` brings back: those the
+    /// declaration has at, in or around what it writes, and an edited one the unit goes in.
+    fn undone(&self, key: &UnitKey, at: &[Step]) -> Vec<Undone<'a>> {
+        if self.gone.is_empty() {
+            return Vec::new();
+        }
+        let written = wanted_at(&self.wanted, key.segments(), at.len(), self.format);
+        self.gone
+            .iter()
+            .filter(|gone| {
+                let around = gone.edited.as_ref();
+                around.is_some_and(|edited| at.starts_with(edited))
+                    || written.iter().any(|written| touches(written, &gone.wanted))
+            })
+            .map(|gone| gone.undone)
+            .collect()
+    }
+
+    fn write_in(&mut self, unit: &'a Unit, declared: &'a Declared) {
+        let segments = unit.key.segments();
+        let document = self.document;
+        let located = locate(&document.value, segments, self.format);
+        let misfit = matches!(
+            unit.current,
+            Current::UnderScalar | Current::InWrongContainer
+        );
+        let commented = match &located {
+            Located::Present(at, _) => self.loses_comment(at, &declared.value),
+            Located::Missing { steps, found, .. } if misfit => {
+                self.loses_comment(steps, &empty(&segments[*found..]))
+            }
+            Located::Missing { .. } | Located::Duplicated => false,
+        };
+        let decision = Decide {
+            key: &unit.key,
+            declared,
+            place: self.place(unit, &located),
+            entry: self.ledger.entry(&unit.key),
             commented,
-            reshaped,
             force: self.force,
             format: self.format,
-        };
-        let decision = decide.decide();
-        let mine = decide.mine() && matches!(decision.entry, Some(Entry::Owned { .. }));
-        let conflicted = matches!(decision.outcome, Some(Outcome::Conflict(_)));
-        let commenting = mine
-            || matches!(
-                decision.outcome,
-                Some(Outcome::Created | Outcome::Removed | Outcome::Forced(_))
-            );
-        let kept = decision.entry.is_some() && !commenting;
-        if let Some(outcome) = decision.outcome {
-            self.outcomes.insert(unit.key.clone(), outcome);
         }
-        if let Some(entry) = decision.entry {
-            self.entries.insert(unit.key.clone(), entry);
+        .decide();
+
+        let writing = decision.write.is_some();
+        let (mut conflicted, mut recorded, mut owned) = (false, false, writing);
+        for decided in decision.outcomes {
+            conflicted |= matches!(decided.outcome, Outcome::Conflict(_));
+            recorded |= decided.entry.is_some();
+            owned |= matches!(decided.entry, Some(Entry::Owned { .. }));
+            self.report(decided.key, decided.outcome);
+            if let Some(entry) = decided.entry {
+                self.entries.insert(decided.key.clone(), entry);
+            }
         }
-        let rewritten = matches!(decision.write, Some(Write::Replace(_) | Write::Remove));
+        let commenting = owned && !conflicted;
+        self.keep(&unit.key, &located, writing || conflicted);
+        if let (Located::Present(at, _), false, false) = (&located, recorded, conflicted) {
+            self.kept.theirs.insert(at.clone());
+        }
+        let read = located.at().map(<[Step]>::to_vec);
+        let comments = self.owned_comments(&unit.key, read.as_deref());
         let placed = match decision.write {
             None => read.clone(),
-            Some(write) => self.write(write, located, segments, reshaped),
+            Some(value) => self.write(value, located, segments, misfit),
         };
-        if (conflicted || kept) && !owned.is_empty() {
-            self.comments.insert(unit.key.clone(), owned.to_vec());
-        } else if commenting && !conflicted {
-            self.comment(unit, owned, read.as_deref(), placed.as_deref(), rewritten);
+        if commenting {
+            let (read, placed) = (read.as_deref(), placed.as_deref());
+            self.comment(&unit.key, declared, &comments, read, placed, writing);
+        } else if recorded && !comments.is_empty() {
+            self.comments.insert(unit.key.clone(), comments);
         }
+    }
+
+    /// Reports `outcome` for `key`, unless it conflicts already.
+    fn report(&mut self, key: &UnitKey, outcome: Outcome) {
+        if !matches!(self.outcomes.get(key), Some(Outcome::Conflict(_))) {
+            self.outcomes.insert(key.clone(), outcome);
+        }
+    }
+
+    /// Keeps the value of the unit at `key`, or the container it is `created` in.
+    fn keep(&mut self, key: &UnitKey, located: &Located<'_>, created: bool) {
+        let at = match located {
+            Located::Present(at, _) => {
+                self.kept.values.insert(at.clone());
+                at
+            }
+            Located::Missing { steps, .. } if created => {
+                self.kept.containers.insert(steps.clone());
+                steps
+            }
+            Located::Missing { .. } | Located::Duplicated => return,
+        };
+        self.kept.identities.extend(identities(key.segments(), at));
     }
 
     /// Plans a unit's value write; the unit's position once replaces and creates are done.
     fn write(
         &mut self,
-        write: Write,
+        value: Value,
         located: Located<'_>,
         segments: &[Segment],
-        reshaped: bool,
+        misfit: bool,
     ) -> Option<Vec<Step>> {
-        match (write, located) {
-            (Write::Replace(value), Located::Present(at, _)) => {
+        match located {
+            Located::Present(at, _) => {
                 self.replaces.push((at.clone(), value));
                 Some(at)
             }
-            (Write::Remove, Located::Present(at, _)) => {
-                self.removals.push((segments.to_vec(), at));
-                None
+            Located::Missing { steps, found, .. } if misfit => {
+                self.create_containers(segments, found);
+                let rest = &segments[found..];
+                let container = self
+                    .rebuilt
+                    .entry(steps.clone())
+                    .or_insert_with(|| empty(rest));
+                insert(container, rest, value);
+                placed_in(&steps, container, rest, self.format)
             }
-            (Write::Create(value), Located::Missing { steps, found, .. }) if reshaped => {
-                self.reshape(steps, segments, found, value)
-            }
-            (
-                Write::Create(value),
-                Located::Missing {
-                    steps,
-                    found,
-                    length,
-                },
-            ) => {
-                let parents = found..segments.len().saturating_sub(1);
-                self.created.extend(
-                    parents
-                        .filter(|&depth| matches!(segments[depth], Segment::Key(_)))
-                        .filter_map(|depth| address(&segments[..=depth])),
-                );
+            Located::Missing {
+                steps,
+                found,
+                length,
+            } => {
+                self.create_containers(segments, found + 1);
                 self.create(steps, &segments[found..], length, value)
             }
-            _ => {
+            Located::Duplicated => {
                 self.unresolved = true;
                 None
             }
         }
+    }
+
+    /// Names the containers around `segments` as created, from `depth` segments down.
+    fn create_containers(&mut self, segments: &[Segment], depth: usize) {
+        let around = (depth..segments.len()).filter_map(|depth| address(&segments[..depth]));
+        self.created.extend(around);
+    }
+
+    /// Plans the removal of what the tool wrote and the declaration does not keep.
+    fn take_out(&mut self) {
+        let removals: Vec<Vec<Step>> = self
+            .ledger
+            .outermost()
+            .flat_map(|at| self.leftovers(at))
+            .collect();
+        for at in &removals {
+            self.take(at, self.comments_inside(at));
+        }
+        let rebuilt: Vec<Vec<Step>> = self.rebuilt.keys().cloned().collect();
+        for at in &rebuilt {
+            self.take(at, false);
+        }
+        self.removals = removals;
+        let owned: BTreeSet<&UnitKey> = self.ledger.owned().map(|(key, _)| key).collect();
+        let orphaned = self.notes.iter().filter(|note| {
+            owned.contains(note.unit)
+                && !within_any(&self.kept.values, &note.at)
+                && holds(&self.document.notes, &note.at, note.comment)
+        });
+        self.comment_edits
+            .extend(orphaned.map(|note| Edit::Uncomment {
+                at: note.at.clone(),
+                slot: note.comment.slot,
+                text: note.comment.text.clone(),
+            }));
+    }
+
+    /// The outermost positions in the tool's value at `at` that nothing keeps.
+    fn leftovers(&self, at: &[Step]) -> Vec<Vec<Step>> {
+        if self.kept.covers(at) || self.rebuilt.contains_key(at) {
+            return Vec::new();
+        }
+        let kept = self.kept.reaches(at);
+        let commented = self.ledger.created(at) && self.keeps_comment(at);
+        if !kept && !commented {
+            let stands = self
+                .ledger
+                .owned()
+                .any(|(_, standing)| standing.at.starts_with(at) || at.starts_with(&standing.at));
+            return stands.then(|| at.to_vec()).into_iter().collect();
+        }
+        let identity = self.ledger.identity(at).filter(|_| !kept);
+        value_at(&self.document.value, at)
+            .map(|value| within(at, value))
+            .unwrap_or_default()
+            .iter()
+            .filter(|part| !names(part, identity))
+            .flat_map(|part| self.leftovers(part))
+            .collect()
+    }
+
+    /// Reports the tool's values at `at` as removed, or in conflict over a comment inside.
+    fn take(&mut self, at: &[Step], commented: bool) {
+        let cause = ValueCause::InnerComment;
+        for (key, recorded, entry) in self.holders(at) {
+            let outcome = match (commented, self.force.forces(key, cause)) {
+                (false, _) => Outcome::Removed,
+                (true, true) => Outcome::Forced(cause),
+                (true, false) => {
+                    self.entries.insert(recorded.clone(), entry);
+                    conflict(key, Cause::Value(cause))
+                }
+            };
+            self.report(key, outcome);
+        }
+    }
+
+    /// The keys that name the tool's values at `at`, each with the entry that records it: its
+    /// own, or that of the value around it.
+    fn holders(&self, at: &[Step]) -> Vec<(&'a UnitKey, &'a UnitKey, Entry)> {
+        let inside: Vec<_> = self
+            .ledger
+            .owned()
+            .filter(|(_, standing)| standing.at.starts_with(at))
+            .map(|(key, standing)| (key, key, standing.entry))
+            .collect();
+        let around = self
+            .ledger
+            .owned()
+            .find(|(_, standing)| at.starts_with(&standing.at));
+        let Some((whole, standing)) = around.filter(|_| inside.is_empty()) else {
+            return inside;
+        };
+        let parts: Vec<_> = self
+            .units
+            .iter()
+            .filter(|unit| unit.declared.is_none())
+            .filter(|unit| {
+                let located = locate(&self.document.value, unit.key.segments(), self.format);
+                located.at().is_some_and(|part| part.starts_with(at))
+            })
+            .map(|unit| (&unit.key, whole, standing.entry))
+            .collect();
+        if parts.is_empty() {
+            vec![(whole, whole, standing.entry)]
+        } else {
+            parts
+        }
+    }
+
+    /// The comments the tool wrote in the unit at `key`, whichever unit they were recorded for.
+    fn owned_comments(&self, key: &UnitKey, read: Option<&[Step]>) -> Vec<Comment> {
+        let mut owned = self.recorded_comments.get(key).cloned().unwrap_or_default();
+        let others = self
+            .notes
+            .iter()
+            .filter(|note| note.unit != key && self.ledger.stands(note.unit));
+        for note in others {
+            let Some(within) = read.and_then(|at| note.at.strip_prefix(at)) else {
+                continue;
+            };
+            let comment = Comment {
+                within: within.iter().map(Within::of).collect(),
+                slot: note.comment.slot,
+                text: note.comment.text.clone(),
+            };
+            if !owned.contains(&comment) {
+                owned.push(comment);
+            }
+        }
+        owned
     }
 
     /// Plans the comments of a unit, read at `read` and placed at `placed` once the value is
@@ -793,17 +963,14 @@ impl<'a> Planner<'a> {
     /// a held comment the tool does not own stays the user's.
     fn comment(
         &mut self,
-        unit: &Unit,
+        key: &UnitKey,
+        declared: &Declared,
         owned: &[Comment],
         read: Option<&[Step]>,
         placed: Option<&[Step]>,
         rewritten: bool,
     ) {
-        let declared = unit
-            .declared
-            .as_ref()
-            .map(|declared| declared.comments.as_slice())
-            .unwrap_or_default();
+        let declared = declared.comments.as_slice();
         let document = self.document;
         let held = |comment: &Comment| {
             read.is_some_and(|at| holds(&document.notes, &steps(at, &comment.within), comment))
@@ -839,8 +1006,8 @@ impl<'a> Planner<'a> {
             }
             if mine || !held(comment) {
                 self.candidates.push(Candidate {
-                    segments: unit.key.segments().to_vec(),
-                    key: unit.key.clone(),
+                    segments: key.segments().to_vec(),
+                    key: key.clone(),
                     comment: comment.clone(),
                     fresh: !mine,
                     edit,
@@ -848,184 +1015,77 @@ impl<'a> Planner<'a> {
             }
         }
         if !withheld.is_empty() {
-            self.comments.insert(unit.key.clone(), withheld);
+            self.comments.insert(key.clone(), withheld);
         }
     }
 
-    /// Whether a comment stays inside the container at `at` or ending its first line once the
-    /// comments `taken` are out.
-    fn keeps_comment(&self, at: &[Step], taken: &BTreeSet<(&[Step], Slot, &str)>) -> bool {
+    /// Whether writing `value` at `at` loses a comment the tool does not own.
+    fn loses_comment(&self, at: &[Step], value: &Value) -> bool {
+        self.comments_inside(at)
+            && value_at(&self.document.value, at)
+                .is_some_and(|held| !self.format.keeps_inner_comments(held, value))
+    }
+
+    /// Whether a comment the tool does not own sits inside the value at `at`.
+    fn comments_inside(&self, at: &[Step]) -> bool {
+        self.document.commented.contains(at) && self.foreign_comment(at, false)
+    }
+
+    /// Whether a comment the tool does not own sits inside the container at `at` or ends its
+    /// first line.
+    fn keeps_comment(&self, at: &[Step]) -> bool {
         let commented =
             self.document.commented.contains(at) || self.document.annotated.contains(at);
-        commented
-            && self.comment_kept(at, true, |position, slot, text| {
-                taken.contains(&(position, slot, text))
-            })
+        commented && self.foreign_comment(at, true)
     }
 
-    /// Whether a comment the tool does not own, by `owned`, sits inside the value at `at`.
-    fn foreign_comment(&self, at: &[Step], owned: &[Comment]) -> bool {
-        self.comment_kept(at, false, |position, slot, text| {
-            owned.iter().any(|comment| {
-                comment.slot == slot
-                    && comment.text == text
-                    && steps(at, &comment.within) == position
+    /// Whether the document holds a comment the tool does not own inside the value at `at`,
+    /// or, with `line`, ending its first line.
+    fn foreign_comment(&self, at: &[Step], line: bool) -> bool {
+        let foreign = |position: &[Step], slot: Slot, text: &str| {
+            !self.notes.iter().any(|note| {
+                note.at == position && note.comment.slot == slot && note.comment.text == text
             })
-        })
-    }
-
-    /// Whether the document holds a comment that `gone` does not take out inside the value at
-    /// `at`, or, with `line`, ending its first line.
-    fn comment_kept(
-        &self,
-        at: &[Step],
-        line: bool,
-        gone: impl Fn(&[Step], Slot, &str) -> bool,
-    ) -> bool {
+        };
         self.document
             .notes
             .range(at.to_vec()..)
             .take_while(|(position, _)| position.starts_with(at))
             .any(|(position, notes)| {
                 let inside = position.len() > at.len();
+                let above = notes.above.iter();
                 notes.loose > 0
                     || (inside
-                        && notes
-                            .above
-                            .iter()
-                            .any(|text| !gone(position, Slot::Above, text)))
+                        && above
+                            .into_iter()
+                            .any(|text| foreign(position, Slot::Above, text)))
                     || ((inside || line)
                         && notes
                             .trailing
                             .as_ref()
-                            .is_some_and(|text| !gone(position, Slot::Trailing, text)))
+                            .is_some_and(|text| foreign(position, Slot::Trailing, text)))
             })
     }
 
-    /// Whether `value`, at `at`, is a container the tool created that holds nothing but
-    /// units it owns as recorded: what the tool wrote when the unit had another shape.
-    fn recorded_within(
-        &self,
-        key: &UnitKey,
-        outer: &[Segment],
-        at: &[Step],
-        value: &Value,
-    ) -> bool {
-        if !self.created.contains(key) {
-            return false;
-        }
-        let owned: Vec<Vec<Step>> = self
-            .recorded
-            .iter()
-            .filter(|(_, entry)| matches!(entry, Entry::Owned { .. }))
-            .filter_map(|(inner, entry)| {
-                let inner = inner.segments();
-                if inner.len() <= outer.len() || !inner.starts_with(outer) {
-                    return None;
-                }
-                match locate(&self.document.value, inner, self.format) {
-                    Located::Present(steps, held)
-                        if canonical_hash(held, self.format).ok().as_ref()
-                            == Some(entry.hash()) =>
-                    {
-                        steps.strip_prefix(at).map(<[Step]>::to_vec)
-                    }
-                    _ => None,
-                }
-            })
-            .collect();
-        let owned: Vec<&[Step]> = owned.iter().map(Vec::as_slice).collect();
-        !owned.is_empty() && !remains(value, &owned)
-    }
-
-    /// Whether the scalar at `steps`, where `outer` leads, is one the tool owns as recorded.
-    fn recorded_scalar(&self, outer: &[Segment], steps: &[Step]) -> bool {
-        let held = value_at(&self.document.value, steps);
-        let entry = address(outer).and_then(|key| self.recorded.get(&key));
-        match (held, entry) {
-            (Some(held), Some(Entry::Owned { hash }))
-                if !matches!(held, Value::Map(_) | Value::List(_)) =>
-            {
-                canonical_hash(held, self.format).ok().as_ref() == Some(hash)
-            }
-            _ => false,
-        }
-    }
-
-    /// Replaces the scalar the tool owns at `at` with the container the units below it build,
-    /// `value` at `segments` past the first `found`.
-    fn reshape(
-        &mut self,
-        at: Vec<Step>,
-        segments: &[Segment],
-        found: usize,
-        value: Value,
-    ) -> Option<Vec<Step>> {
-        self.created.extend(address(&segments[..found]));
-        let rest = &segments[found..];
-        let index = self
-            .replaces
-            .iter()
-            .position(|(held, _)| *held == at)
-            .unwrap_or_else(|| {
-                let empty = if rest.first().is_some_and(in_list) {
-                    Value::List(Vec::new())
-                } else {
-                    Value::Map(BTreeMap::new())
-                };
-                self.replaces.push((at, empty));
-                self.replaces.len() - 1
-            });
-        let (at, container) = &mut self.replaces[index];
-        insert(container, rest, value);
-        placed_in(at, container, rest, self.format)
-    }
-
-    /// The created containers some recorded entry still lies in.
+    /// The containers around the plan's entries that the tool created, before or now.
     fn containers(&self) -> BTreeSet<UnitKey> {
-        self.created
-            .iter()
+        let around: BTreeSet<UnitKey> = self
+            .entries
+            .keys()
+            .map(UnitKey::segments)
+            .flat_map(|key| (1..key.len()).filter_map(|depth| address(&key[..depth])))
+            .collect();
+        around
+            .into_iter()
             .filter(|container| {
-                let container = container.segments();
-                self.entries
-                    .keys()
-                    .map(UnitKey::segments)
-                    .any(|entry| entry.len() > container.len() && entry.starts_with(container))
+                let located = locate(&self.document.value, container.segments(), self.format);
+                self.created.contains(container)
+                    || located.at().is_some_and(|at| {
+                        self.ledger.made(at)
+                            && !self.removals.iter().any(|removed| at.starts_with(removed))
+                    })
             })
-            .cloned()
             .collect()
-    }
-
-    /// Plans a record entry that no derived unit matches: an atomic unit of the current
-    /// schema is decided as undeclared; any other entry is stale and released.
-    fn recorded(&mut self, key: &UnitKey, entry: Entry, schema: &Schema, current: &[Unit]) {
-        let segments = key.segments();
-        let held = atomic(segments, schema)
-            && current.iter().all(|other| {
-                let other = other.key.segments();
-                !(other.starts_with(segments) || segments.starts_with(other))
-            });
-        if !held {
-            self.outcomes.insert(key.clone(), Outcome::Released);
-            return;
-        }
-        let current = match locate(&self.document.value, segments, self.format) {
-            Located::Present(steps, _)
-                if (1..=steps.len())
-                    .any(|depth| self.document.duplicated.contains(&steps[..depth])) =>
-            {
-                Current::Duplicated
-            }
-            Located::Present(_, value) => Current::Present(value.clone()),
-            Located::Duplicated => Current::Duplicated,
-            Located::Missing { .. } => Current::Absent,
-        };
-        let unit = Unit {
-            key: key.clone(),
-            current,
-            declared: None,
-        };
-        self.unit(&unit, Some(entry));
     }
 
     /// Creates `value` at `rest`, the segments missing below `steps`: missing keys become
@@ -1065,10 +1125,7 @@ impl<'a> Planner<'a> {
                     self.creates.push(NewElement {
                         at: at.clone(),
                         element: Some(element.clone()),
-                        value: Value::Map(BTreeMap::from([(
-                            field.clone(),
-                            literal_value(literal),
-                        )])),
+                        value: identified(field, literal),
                     });
                     self.creates.len() - 1
                 });
@@ -1132,77 +1189,101 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Every planned edit: replaces, creates, comments, then removals, where a refined keyed element
-    /// whose units are all removed is removed whole, and so is a container the tool created
-    /// that the removals leave empty, unless a comment is inside it or on its own line.
     fn edits(&self) -> Vec<Edit> {
-        let mut changes: Vec<Edit> = self
-            .replaces
-            .iter()
+        let replaces = self.replaces.iter().map(|(at, value)| (at, value));
+        let creates = self.creates.iter().map(|create| Edit::Create {
+            at: create.at.clone(),
+            value: create.value.clone(),
+        });
+        let removals = self.removals.iter().cloned();
+        replaces
+            .chain(&self.rebuilt)
             .map(|(at, value)| Edit::Replace {
                 at: at.clone(),
                 value: value.clone(),
             })
-            .chain(self.creates.iter().map(|create| Edit::Create {
-                at: create.at.clone(),
-                value: create.value.clone(),
-            }))
+            .chain(creates)
             .chain(self.comment_edits.iter().cloned())
-            .collect();
-        let touched = |element: &[Step]| {
-            self.replaces
-                .iter()
-                .map(|(at, _)| at)
-                .chain(self.creates.iter().map(|create| &create.at))
-                .any(|at| at.starts_with(element))
-        };
-
-        let mut parents: Vec<(Vec<Step>, Option<&str>)> = self
-            .removals
-            .iter()
-            .flat_map(|(segments, at)| {
-                segments
-                    .iter()
-                    .enumerate()
-                    .take(segments.len().saturating_sub(1))
-                    .filter_map(|(depth, segment)| match segment {
-                        Segment::Select { field, .. } => {
-                            Some((at[..=depth].to_vec(), Some(field.as_str())))
-                        }
-                        Segment::Key(_) => address(&segments[..=depth])
-                            .is_some_and(|container| self.created.contains(&container))
-                            .then(|| (at[..=depth].to_vec(), None)),
-                        Segment::Element(_) | Segment::Any => None,
-                    })
-            })
-            .collect();
-        parents.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        parents.dedup();
-        let mut removed: Vec<Vec<Step>> = self.removals.iter().map(|(_, at)| at.clone()).collect();
-        let taken: BTreeSet<(&[Step], Slot, &str)> = self
-            .comment_edits
-            .iter()
-            .filter_map(|edit| match edit {
-                Edit::Uncomment { at, slot, text } => Some((at.as_slice(), *slot, text.as_str())),
-                _ => None,
-            })
-            .collect();
-        for (parent, identity) in parents {
-            let emptied = |value: &Value| match identity {
-                Some(field) => bare(value, field, &parent, &removed),
-                None => {
-                    !self.keeps_comment(&parent, &taken)
-                        && !remains(value, &within_prefix(&removed, &parent))
-                }
-            };
-            if !touched(&parent) && value_at(&self.document.value, &parent).is_some_and(emptied) {
-                removed.retain(|at| !at.starts_with(&parent));
-                removed.push(parent);
-            }
-        }
-        changes.extend(removed.into_iter().map(|at| Edit::Remove { at }));
-        changes
+            .chain(removals.map(|at| Edit::Remove { at }))
+            .collect()
     }
+}
+
+/// Whether `at` is at or inside one of `positions`.
+fn within_any(positions: &BTreeSet<Vec<Step>>, at: &[Step]) -> bool {
+    (1..=at.len()).any(|depth| positions.contains(&at[..depth]))
+}
+
+/// Whether `at` is one of `positions`, inside one or around one.
+fn touches(at: &[Step], positions: &[Vec<Step>]) -> bool {
+    positions
+        .iter()
+        .any(|position| at.starts_with(position) || position.starts_with(at))
+}
+
+/// The value `key` records, with where `wanted` has it again; `None` for one of several
+/// values that share the key.
+fn gone<'a>(key: &'a UnitKey, lost: &Lost, wanted: &Value, format: Format) -> Option<Gone<'a>> {
+    let (cause, edited) = match &lost.loss {
+        Loss::Deleted => (ValueCause::ForeignDeletion, None),
+        Loss::Edited(at) => (ValueCause::ForeignEdit, Some(at.clone())),
+        Loss::Copied => return None,
+    };
+    Some(Gone {
+        undone: Undone {
+            key,
+            entry: lost.entry,
+            cause,
+        },
+        edited,
+        wanted: wanted_at(wanted, key.segments(), 0, format),
+    })
+}
+
+/// Where `segments` lead in `wanted`, the declaration written into an empty document, with the
+/// identity fields that lead there from `depth` steps down.
+fn wanted_at(wanted: &Value, segments: &[Segment], depth: usize, format: Format) -> Vec<Vec<Step>> {
+    let mut at = positions(wanted, segments, format);
+    let fields: Vec<Vec<Step>> = at
+        .iter()
+        .flat_map(|at| identities(segments, at))
+        .filter(|field| field.len() > depth + 1)
+        .collect();
+    at.extend(fields);
+    at
+}
+
+/// The identity fields of the elements `segments` select on the way to `at`.
+fn identities(segments: &[Segment], at: &[Step]) -> Vec<Vec<Step>> {
+    segments
+        .iter()
+        .zip(1..=at.len())
+        .filter_map(|(segment, depth)| match segment {
+            Segment::Select { field, .. } => {
+                Some([&at[..depth], &[Step::Key(field.clone())]].concat())
+            }
+            Segment::Key(_) | Segment::Element(_) | Segment::Any => None,
+        })
+        .collect()
+}
+
+/// The recorded comments whose units lead somewhere in `document`.
+fn notes<'a>(
+    comments: &'a BTreeMap<UnitKey, Vec<Comment>>,
+    document: &Document,
+    format: Format,
+) -> Vec<Note<'a>> {
+    let mut notes = Vec::new();
+    for (unit, comments) in comments {
+        if let Located::Present(at, _) = locate(&document.value, unit.segments(), format) {
+            notes.extend(comments.iter().map(|comment| Note {
+                unit,
+                at: steps(&at, &comment.within),
+                comment,
+            }));
+        }
+    }
+    notes
 }
 
 /// The scalar `document` holds where a container of the unit at `key` belongs, with its
@@ -1318,107 +1399,6 @@ fn key_step(segment: &Segment) -> Option<Step> {
     }
 }
 
-/// Builds `value` into a new element along `segments`, adding the containers they need.
-fn insert(node: &mut Value, segments: &[Segment], value: Value) {
-    let Some((segment, rest)) = segments.split_first() else {
-        *node = value;
-        return;
-    };
-    match (segment, node) {
-        (Segment::Key(key), Value::Map(members)) => {
-            let empty = if rest.first().is_some_and(in_list) {
-                Value::List(Vec::new())
-            } else {
-                Value::Map(BTreeMap::new())
-            };
-            insert(members.entry(key.clone()).or_insert(empty), rest, value);
-        }
-        (Segment::Select { field, literal }, Value::List(elements)) => {
-            let index = elements
-                .iter()
-                .position(|element| identify(element, field).as_ref() == Some(literal))
-                .unwrap_or_else(|| {
-                    elements.push(Value::Map(BTreeMap::from([(
-                        field.clone(),
-                        literal_value(literal),
-                    )])));
-                    elements.len() - 1
-                });
-            insert(&mut elements[index], rest, value);
-        }
-        (Segment::Element(_), Value::List(elements)) => elements.push(value),
-        _ => {}
-    }
-}
-
-fn literal_value(literal: &Literal) -> Value {
-    match literal {
-        Literal::String(text) => Value::String(text.clone()),
-        Literal::Integer(integer) => Value::Integer(*integer),
-        Literal::Boolean(boolean) => Value::Boolean(*boolean),
-    }
-}
-
-fn value_at<'a>(mut value: &'a Value, steps: &[Step]) -> Option<&'a Value> {
-    for step in steps {
-        value = match (step, value) {
-            (Step::Key(key), Value::Map(members)) => members.get(key)?,
-            (Step::Index(index), Value::List(elements)) => elements.get(*index)?,
-            _ => return None,
-        };
-    }
-    Some(value)
-}
-
-/// Whether a keyed element at `at` keeps only its identity field once `removed` is gone,
-/// counting containers the removals empty as gone.
-fn bare(element: &Value, field: &str, at: &[Step], removed: &[Vec<Step>]) -> bool {
-    let below = within_prefix(removed, at);
-    let Value::Map(members) = element else {
-        return false;
-    };
-    members
-        .iter()
-        .filter(|(name, _)| name.as_str() != field)
-        .all(|(name, member)| !remains(member, &within(&below, &Step::Key(name.clone()))))
-}
-
-fn within_prefix<'a>(removed: &'a [Vec<Step>], at: &[Step]) -> Vec<&'a [Step]> {
-    removed
-        .iter()
-        .filter_map(|removed| removed.strip_prefix(at))
-        .collect()
-}
-
-fn within<'a>(removed: &[&'a [Step]], step: &Step) -> Vec<&'a [Step]> {
-    removed
-        .iter()
-        .filter_map(|removed| match removed.split_first() {
-            Some((first, rest)) if first == step => Some(rest),
-            _ => None,
-        })
-        .collect()
-}
-
-fn remains(value: &Value, removed: &[&[Step]]) -> bool {
-    if removed.is_empty() {
-        return true;
-    }
-    if removed.iter().any(|removed| removed.is_empty()) {
-        return false;
-    }
-    match value {
-        Value::Map(members) => members
-            .iter()
-            .any(|(name, member)| remains(member, &within(removed, &Step::Key(name.clone())))),
-        Value::List(elements) => elements
-            .iter()
-            .enumerate()
-            .any(|(index, element)| remains(element, &within(removed, &Step::Index(index)))),
-        _ => true,
-    }
-}
-
 /// The document `edits` should produce, applied in `format::edit`'s order.
 fn expected(read: &Value, edits: &[Edit]) -> Option<Value> {
     let mut document = read.clone();
@@ -1511,6 +1491,9 @@ fn same(a: &Value, b: &Value, format: Format) -> bool {
         },
     }
 }
+
+#[cfg(test)]
+mod kinds;
 
 #[cfg(test)]
 mod tests {
@@ -1664,8 +1647,7 @@ seed = "user"
 seed_new = "n"
 relabel = "w"
 seeded_gone = "s"
-list = ["a"]
-tool = { x = 1 }
+tool = {}
 repos = [{ id = "mypy", args = ["-v"] }]
 "#;
 
@@ -1691,17 +1673,20 @@ repos = [{ id = "mypy", args = ["-v"] }]
                     Policy::Enforce,
                 ),
             ],
-            record([
-                ("mine", owned(&text("old"))),
-                ("owned_gone", owned(&text("kept"))),
-                ("edited_gone", owned(&text("orig"))),
-                ("seed", seeded(&text("s"))),
-                ("relabel", owned(&text("w"))),
-                ("seeded_gone", seeded(&text("s"))),
-                ("list", owned(&Value::List(vec![text("a")]))),
-                ("tool.x", owned(&Value::Integer(1))),
-                (r#"repos[id="ruff"].args[="--fix"]"#, owned(&text("--fix"))),
-            ]),
+            Record {
+                containers: [key(r#"repos[id="ruff"]"#), key(r#"repos[id="ruff"].args"#)].into(),
+                ..record([
+                    ("mine", owned(&text("old"))),
+                    ("owned_gone", owned(&text("kept"))),
+                    ("edited_gone", owned(&text("orig"))),
+                    ("seed", seeded(&text("s"))),
+                    ("relabel", owned(&text("w"))),
+                    ("seeded_gone", seeded(&text("s"))),
+                    ("list", owned(&Value::List(vec![text("a")]))),
+                    ("tool.x", owned(&Value::Integer(1))),
+                    (r#"repos[id="ruff"].args[="--fix"]"#, owned(&text("--fix"))),
+                ])
+            },
             AS_READ,
         );
 
@@ -1719,8 +1704,8 @@ repos = [{ id = "mypy", args = ["-v"] }]
                 ("seed_new".to_owned(), Outcome::Created),
                 ("relabel".to_owned(), Outcome::Unchanged),
                 ("seeded_gone".to_owned(), Outcome::Released),
-                ("list".to_owned(), Outcome::Released),
-                ("tool.x".to_owned(), Outcome::Released),
+                ("list".to_owned(), Outcome::Removed),
+                ("tool.x".to_owned(), Outcome::Removed),
                 (
                     r#"repos[id="ruff"].args[="--fix"]"#.to_owned(),
                     Outcome::Removed
@@ -1855,7 +1840,7 @@ repos = [{ id = "mypy", args = ["-v"] }]
     }
 
     #[test]
-    fn plan_releases_a_record_entry_above_a_declared_unit() {
+    fn plan_keeps_a_value_written_whole_when_its_parts_are_declared() {
         let snapshot = snapshot(
             &[],
             vec![("a.b", Value::Integer(2), Policy::Enforce)],
@@ -1863,14 +1848,11 @@ repos = [{ id = "mypy", args = ["-v"] }]
             "a = { b = 1 }\n",
         );
 
-        let planned = plan(&snapshot, &Force::On).unwrap();
+        let planned = plan(&snapshot, &Force::Off).unwrap();
 
         assert_eq!(
             outcomes(&planned),
-            BTreeMap::from([
-                ("a".to_owned(), Outcome::Released),
-                ("a.b".to_owned(), Outcome::Forced(ValueCause::ForeignEdit)),
-            ]),
+            BTreeMap::from([("a.b".to_owned(), Outcome::Replaced)]),
         );
         assert_eq!(
             entries(&planned),

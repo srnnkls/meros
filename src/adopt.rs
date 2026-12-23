@@ -68,6 +68,9 @@ pub fn adopt(
                 owned.sort();
                 owned.dedup();
             }
+            record
+                .entries
+                .retain(|other, _| !other.segments().starts_with(key.segments()));
             record.entries.insert(key, entry);
         }
     }

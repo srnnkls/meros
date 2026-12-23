@@ -4,7 +4,7 @@ use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::comment::Comment;
-use crate::unit::UnitKey;
+use crate::unit::{Policy, UnitKey};
 
 /// What the tool last wrote in one file; the caller stores it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -13,8 +13,8 @@ pub struct Record {
     pub scheme: Scheme,
     /// The recorded units, `Owned` or `Seeded`, sorted by key.
     pub entries: BTreeMap<UnitKey, Entry>,
-    /// The containers the tool created around its entries, by address; a retraction removes
-    /// an emptied container only when it is one of these. Omitted when empty.
+    /// The containers and keyed elements the tool created around its entries, by address; an
+    /// emptied container goes only when it is one of these. Omitted when empty.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub containers: BTreeSet<UnitKey>,
     /// The comments the tool wrote, by the unit they sit in, relative to it. Omitted when
@@ -113,6 +113,15 @@ impl Entry {
         crate::value::canonical_hash(value, format)
             .ok()
             .map(|hash| Self::Owned { hash })
+    }
+
+    /// The entry as `policy` holds its unit.
+    pub(crate) fn under(self, policy: &Policy) -> Self {
+        let hash = *self.hash();
+        match policy {
+            Policy::Enforce => Self::Owned { hash },
+            Policy::CreateOnly => Self::Seeded { hash },
+        }
     }
 
     /// The canonical hash of the written value.
