@@ -5,7 +5,7 @@ use toml_edit::{
     Array, ArrayOfTables, Decor, DocumentMut, InlineTable, Item, Key, RawString, Table, TableLike,
 };
 
-use super::{Document, Edit, Notes, Step, body};
+use super::{Document, Edit, Notes, Step, body, places};
 use crate::comment::Slot;
 use crate::error::FormatError;
 use crate::value::{Datetime, Value};
@@ -76,11 +76,15 @@ impl Reader {
         }
     }
 
-    /// Counts the comments in `text` as loose in the value at `at`.
     fn loose(&mut self, at: &[Step], text: &str) {
-        let count = text.matches('#').count();
-        if count > 0 {
-            self.notes.entry(at.to_vec()).or_default().loose += count;
+        let lines: Vec<String> = text
+            .lines()
+            .filter_map(trailing)
+            .map(str::to_owned)
+            .collect();
+        if !lines.is_empty() {
+            let notes = self.notes.entry(at.to_vec()).or_default();
+            notes.loose.extend(lines);
         }
     }
 
@@ -131,6 +135,9 @@ impl Reader {
             }
             Toml::Array(array) => {
                 let mut inside = commented_raw(array.trailing());
+                if array.is_empty() {
+                    self.loose(&self.at.clone(), text(Some(array.trailing())));
+                }
                 let mut elements = Vec::new();
                 for (index, element) in array.iter().enumerate() {
                     let prefix = text(element.decor().prefix());
@@ -140,7 +147,10 @@ impl Reader {
                         .and_then(|tail| tail.split_once('\n'))
                         .unwrap_or_default();
                     self.note(&at, prefix, tail);
-                    self.loose(&at, rest);
+                    let own = text(element.decor().suffix()).contains('\n');
+                    if own || index + 1 == array.len() {
+                        self.loose(&self.at.clone(), rest);
+                    }
                     if index == 0 {
                         self.loose(&self.at.clone(), opening);
                     }
@@ -153,6 +163,7 @@ impl Reader {
             }
             Toml::InlineTable(table) => {
                 let (members, inside) = self.entries(table);
+                self.loose(&self.at.clone(), text(Some(table.trailing())));
                 self.mark(members, inside || commented_raw(table.trailing()))
             }
         }
@@ -242,39 +253,54 @@ fn commented_raw(raw: &RawString) -> bool {
 
 fn apply(document: &mut DocumentMut, edit: &Edit) -> Option<()> {
     match edit {
-        Edit::Replace { at, value } => merge(document, at, value),
+        Edit::Replace { at, value } => replace(document.as_item_mut(), at, value),
         Edit::Create { at, value } => create(document.as_item_mut(), at, value),
         Edit::Remove { at } => remove(document, at),
-        Edit::Uncomment { at, slot, text } => rewrite(document, at, *slot, |held| match slot {
-            Slot::Above => take_above(held, text),
-            Slot::Trailing => take_trailing(held, text),
-        }),
-        Edit::Comment { at, slot, text } => rewrite(document, at, *slot, |held| match slot {
-            Slot::Above => put_above(held, text),
-            Slot::Trailing => put_trailing(held, text),
-        }),
+        Edit::Uncomment { at, slot, text } => {
+            rewrite(document, at, *slot, |held| match slot {
+                Slot::Above => take_above(held, text),
+                Slot::Trailing => take_trailing(held, text),
+            })?;
+            Some(())
+        }
+        Edit::Comment { at, slot, text } => {
+            comment(document, at, *slot, text)?;
+            Some(())
+        }
+        Edit::Carry { at, slot, text } => {
+            places(at, *slot).any(|(at, slot)| comment(document, at, slot, text) == Some(true));
+            Some(())
+        }
     }
+}
+
+fn comment(document: &mut DocumentMut, at: &[Step], slot: Slot, text: &str) -> Option<bool> {
+    rewrite(document, at, slot, |held| match slot {
+        Slot::Above => put_above(held, text),
+        Slot::Trailing => put_trailing(held, text),
+    })
 }
 
 /// Rewrites the text holding the comments in `slot` beside the value at `at` by `change`: a
 /// key's or table header's prefix and its value's or header's suffix, and in a multi-line
 /// array an element's lines above it and the rest of its line after its comma.
-/// An inline table's members, which stay on one line, take none.
+/// An inline table's members, which stay on one line, take none, and neither does a table
+/// without a header of its own. Whether the position takes one.
 fn rewrite(
     document: &mut DocumentMut,
     at: &[Step],
     slot: Slot,
     change: impl FnOnce(&str) -> String,
-) -> Option<()> {
+) -> Option<bool> {
     let (last, parents) = at.split_last()?;
     match (locate(document.as_item_mut(), parents)?, last) {
         (Item::ArrayOfTables(tables), Step::Index(index)) => {
             rewrite_decor(tables.get_mut(*index)?.decor_mut(), slot, change);
         }
         (Item::Value(Toml::Array(array)), Step::Index(index)) => {
-            rewrite_element(array, *index, slot, change);
+            return Some(rewrite_element(array, *index, slot, change));
         }
-        (Item::Value(Toml::InlineTable(_)), Step::Key(_)) => {}
+        (Item::Value(Toml::InlineTable(_)), Step::Key(_)) => return Some(false),
         (parent, Step::Key(key)) => {
             let table = parent.as_table_like_mut()?;
             match (slot, table.get(key)?.is_value()) {
@@ -289,16 +315,17 @@ fn rewrite(
                     let suffix = change(text(decor.suffix()));
                     decor.set_suffix(suffix);
                 }
-                (_, false) => {
-                    if let Some(table) = table.get_mut(key)?.as_table_mut() {
+                (_, false) => match table.get_mut(key)?.as_table_mut() {
+                    Some(table) if !table.is_implicit() && !table.is_dotted() => {
                         rewrite_decor(table.decor_mut(), slot, change);
                     }
-                }
+                    Some(_) | None => return Some(false),
+                },
             }
         }
         _ => return None,
     }
-    Some(())
+    Some(true)
 }
 
 fn rewrite_decor(decor: &mut Decor, slot: Slot, change: impl FnOnce(&str) -> String) {
@@ -322,7 +349,7 @@ fn rewrite_element(
     index: usize,
     slot: Slot,
     change: impl FnOnce(&str) -> String,
-) {
+) -> bool {
     let held = match slot {
         Slot::Above => array
             .get(index)
@@ -330,7 +357,7 @@ fn rewrite_element(
         Slot::Trailing => tail(array, index),
     };
     let Some((line, rest)) = held.and_then(|held| held.split_once('\n')) else {
-        return;
+        return false;
     };
     let changed = match slot {
         Slot::Above => format!("{line}\n{}", change(rest)),
@@ -353,6 +380,7 @@ fn rewrite_element(
         (Slot::Trailing, false, Some(next)) => next.decor_mut().set_prefix(changed),
         (Slot::Trailing, false, None) => array.set_trailing(changed),
     }
+    true
 }
 
 /// The text holding the rest of an element's line in a multi-line array: its own suffix when
@@ -433,62 +461,13 @@ fn take_trailing(tail: &str, text: &str) -> String {
     }
 }
 
-/// Replaces the value at `at` entry by entry where it and `value` are both tables or both
-/// lists: a key or position both hold keeps its comments and formatting, one only the old value
-/// holds goes as a removal does, and one only `value` holds comes as a create does.
-fn merge(document: &mut DocumentMut, at: &[Step], value: &Value) -> Option<()> {
-    let held: Option<Vec<Step>> = match (&*locate(document.as_item_mut(), at)?, value) {
-        (item, Value::Map(_)) if item.is_table_like() => Some(
-            item.as_table_like()?
-                .iter()
-                .map(|(key, _)| Step::Key(key.to_owned()))
-                .collect(),
-        ),
-        (Item::Value(Toml::Array(array)), Value::List(_)) => {
-            Some((0..array.len()).map(Step::Index).collect())
-        }
-        (Item::ArrayOfTables(tables), Value::List(elements))
-            if !elements.is_empty()
-                && elements
-                    .iter()
-                    .all(|element| matches!(element, Value::Map(_))) =>
-        {
-            Some((0..tables.len()).map(Step::Index).collect())
-        }
-        _ => None,
-    };
-    let Some(held) = held else {
-        return replace(document.as_item_mut(), at, value);
-    };
-    let entries: Vec<(Step, &Value)> = match value {
-        Value::Map(members) => members
-            .iter()
-            .map(|(key, member)| (Step::Key(key.clone()), member))
-            .collect(),
-        Value::List(elements) => elements
-            .iter()
-            .enumerate()
-            .map(|(index, element)| (Step::Index(index), element))
-            .collect(),
-        _ => return None,
-    };
-    let below = |step: &Step| [at, std::slice::from_ref(step)].concat();
-    for step in held.iter().rev() {
-        if entries.iter().all(|(entry, _)| entry != step) {
-            remove(document, &below(step))?;
-        }
-    }
-    for (step, entry) in entries {
-        if held.contains(&step) {
-            merge(document, &below(&step), entry)?;
-        } else {
-            create(document.as_item_mut(), &below(&step), entry)?;
-        }
-    }
-    Some(())
-}
-
 fn replace(document: &mut Item, at: &[Step], value: &Value) -> Option<()> {
+    if let Some((Step::Index(_), list)) = at.split_last()
+        && !matches!(value, Value::Map(_))
+    {
+        locate(document, at)?.as_table_mut().map(Table::clear);
+        inline(document, list)?;
+    }
     match (locate(document, at)?, value) {
         (Item::Table(table), Value::Map(members)) => {
             table.clear();
@@ -503,15 +482,15 @@ fn replace(document: &mut Item, at: &[Step], value: &Value) -> Option<()> {
             *old = encode(value)?;
             *old.decor_mut() = decor;
         }
-        (Item::ArrayOfTables(old), Value::List(elements))
-            if !elements.is_empty()
-                && elements
-                    .iter()
-                    .all(|element| matches!(element, Value::Map(_))) =>
-        {
-            *old = tables(old.get(0), elements)?;
+        (Item::Table(table), _) => {
+            table.clear();
+            return represent(document, at, header(value)?);
         }
-        _ => return represent(document, at, header(value)?),
+        (Item::ArrayOfTables(tables), _) => {
+            tables.iter_mut().for_each(Table::clear);
+            return represent(document, at, header(value)?);
+        }
+        (Item::None, _) => return None,
     }
     Some(())
 }
@@ -572,24 +551,6 @@ fn represent(document: &mut Item, at: &[Step], mut replaced: Item) -> Option<()>
     Some(())
 }
 
-/// An array of tables holding `elements`, the first under the header decor of `first`.
-fn tables(first: Option<&Table>, elements: &[Value]) -> Option<ArrayOfTables> {
-    let mut tables = ArrayOfTables::new();
-    for element in elements {
-        let Value::Map(members) = element else {
-            return None;
-        };
-        let mut table = Table::new();
-        fill(&mut table, members)?;
-        tables.push(table);
-    }
-    if let (Some(first), Some(table)) = (first, tables.get_mut(0)) {
-        *table.decor_mut() = first.decor().clone();
-        table.set_position(first.position());
-    }
-    Some(tables)
-}
-
 /// Turns an array of tables at `at` into an array of inline tables, which takes any value.
 fn inline(document: &mut Item, at: &[Step]) -> Option<()> {
     match locate(document, at) {
@@ -612,18 +573,21 @@ fn create(document: &mut Item, at: &[Step], value: &Value) -> Option<()> {
     }
     match (parent, last) {
         (Item::Table(table), Step::Key(key)) => append(table, key, header(value)?),
-        (Item::ArrayOfTables(tables), Step::Index(_)) => {
+        (Item::ArrayOfTables(tables), Step::Index(index)) => {
             let Value::Map(members) = value else {
                 return None;
             };
             let mut table = Table::new();
             fill(&mut table, members)?;
-            tables.push(table);
+            table.set_position(tables.get(*index).and_then(Table::position));
+            tables.insert((*index).min(tables.len()), table);
         }
         (Item::Value(Toml::InlineTable(table)), Step::Key(key)) => {
             append_inline(table, key, encode(value)?);
         }
-        (Item::Value(Toml::Array(array)), Step::Index(_)) => push(array, encode(value)?),
+        (Item::Value(Toml::Array(array)), Step::Index(index)) => {
+            insert(array, *index, encode(value)?);
+        }
         _ => return None,
     }
     Some(())
@@ -682,7 +646,9 @@ fn container<'a>(item: &'a mut Item, step: &Step, vacant: Vacant) -> Option<&'a 
             (Item::ArrayOfTables(tables), Step::Index(_)) if vacant == Vacant::Table => {
                 tables.push(Table::new());
             }
-            (Item::Value(Toml::Array(array)), Step::Index(_)) => push(array, vacant.value()),
+            (Item::Value(Toml::Array(array)), Step::Index(index)) => {
+                insert(array, *index, vacant.value());
+            }
             _ => return None,
         }
     }
@@ -719,29 +685,66 @@ fn append(table: &mut Table, key: &str, item: Item) {
 
 fn append_inline(table: &mut InlineTable, key: &str, mut value: Toml) {
     let mut formatted = Key::new(key);
+    let alone = table.len() == 1;
     if let Some(last) = table.iter().last().map(|(last, _)| last.to_owned())
         && let Some((last_key, Item::Value(last_value))) = table.get_key_value_mut(&last)
     {
         formatted = formatted.with_leaf_decor(last_key.leaf_decor().clone());
+        if alone {
+            formatted.leaf_decor_mut().set_prefix(" ");
+        }
         *value.decor_mut() = last_value.decor().clone();
         last_value.decor_mut().set_suffix("");
     }
     table.insert_formatted(&formatted, value);
 }
 
-fn push(array: &mut Array, mut value: Toml) {
-    let line = array
-        .iter()
-        .last()
-        .and_then(|last| last.decor().prefix()?.as_str())
-        .and_then(|prefix| prefix.rfind('\n').map(|start| prefix[start..].to_owned()));
-    match line {
-        Some(line) => {
-            value.decor_mut().set_prefix(line);
-            array.push_formatted(value);
-        }
-        None => array.push(value),
+fn gap(array: &Array, index: usize) -> &str {
+    let next = array.get(index).map(|next| next.decor().prefix());
+    text(next.unwrap_or_else(|| Some(array.trailing())))
+}
+
+fn set_gap(array: &mut Array, index: usize, gap: String) {
+    match array.get_mut(index) {
+        Some(next) => next.decor_mut().set_prefix(gap),
+        None => array.set_trailing(gap),
     }
+}
+
+/// `toml_edit` keeps the text after a last element without a comma as that element's.
+fn free_last(array: &mut Array) {
+    let Some(last) = array.iter_mut().last() else {
+        return;
+    };
+    let suffix = text(last.decor().suffix()).to_owned();
+    last.decor_mut().set_suffix("");
+    let trailing = format!("{suffix}{}", text(Some(array.trailing())));
+    array.set_trailing(trailing);
+}
+
+fn insert(array: &mut Array, index: usize, mut value: Toml) {
+    free_last(array);
+    let index = index.min(array.len());
+    let held = gap(array, index).to_owned();
+    let indentation = array
+        .get(index)
+        .or_else(|| array.iter().last())
+        .and_then(|sibling| text(sibling.decor().prefix()).rsplit_once('\n'))
+        .map(|(_, indentation)| indentation.to_owned());
+    let prefix = match (held.split_once('\n'), indentation) {
+        (Some((opening, below)), Some(indentation)) => {
+            set_gap(array, index, format!("\n{below}"));
+            format!("{opening}\n{indentation}")
+        }
+        _ if index == array.len() => if index == 0 { "" } else { " " }.to_owned(),
+        _ if index == 0 => {
+            set_gap(array, index, " ".to_owned());
+            held
+        }
+        _ => held,
+    };
+    value.decor_mut().set_prefix(prefix);
+    array.insert_formatted(index, value);
 }
 
 fn header(value: &Value) -> Option<Item> {
@@ -908,21 +911,31 @@ fn remove_element(array: &mut Array, index: usize) -> Option<()> {
     if index >= array.len() {
         return None;
     }
+    free_last(array);
     let removed = array.remove(index);
-    let comments = comments(removed.decor());
-    // An element prefix opens with its own line break.
-    let comments = comments.strip_suffix('\n').unwrap_or(&comments);
-    match array.get_mut(index) {
-        Some(next) if index == 0 && !text(next.decor().prefix()).contains('\n') => {
-            next.decor_mut()
-                .set_prefix(text(removed.decor().prefix()).to_owned());
+    let before = text(removed.decor().prefix());
+    let after = format!("{}{}", text(removed.decor().suffix()), gap(array, index));
+    let merged = match (before.split_once('\n'), after.split_once('\n')) {
+        (Some((opening, above)), Some((ending, below))) => {
+            let indentation = above.rsplit('\n').next().unwrap_or_default();
+            let mut lines: String = above
+                .split_inclusive('\n')
+                .filter(|line| line.contains('#'))
+                .collect();
+            if ending.contains('#') {
+                lines.extend([indentation, ending.trim(), "\n"]);
+            }
+            format!("{opening}\n{lines}{below}")
         }
-        Some(next) => prepend(next.decor_mut(), comments),
-        None => {
-            let trailing = format!("{comments}{}", text(Some(array.trailing())));
-            array.set_trailing(trailing);
+        (Some(_), None) if index < array.len() => before.to_owned(),
+        (Some(_), None) if before.contains('#') => {
+            let end = before.rfind('\n').map_or(0, |end| end + 1);
+            format!("{}{after}", &before[..end])
         }
-    }
+        (None, None) if index == 0 && !array.is_empty() => before.to_owned(),
+        (Some(_) | None, _) => after,
+    };
+    set_gap(array, index, merged);
     Some(())
 }
 
@@ -1110,7 +1123,7 @@ mod tests {
     }
 
     fn edited(source: &str, edits: &[Edit]) -> String {
-        String::from_utf8(edit(source.as_bytes(), edits).unwrap()).unwrap()
+        String::from_utf8(format::edit(Format::Toml, source.as_bytes(), edits).unwrap()).unwrap()
     }
 
     #[test]
@@ -1123,7 +1136,7 @@ mod tests {
         let notes = |above: &[&str], trailing: Option<&str>| Notes {
             above: above.iter().map(|line| (*line).to_owned()).collect(),
             trailing: trailing.map(str::to_owned),
-            loose: 0,
+            loose: Vec::new(),
         };
         let element = |index| [at(&["run"]), vec![Step::Index(index)]].concat();
         assert_eq!(

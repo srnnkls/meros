@@ -1051,19 +1051,21 @@ fn a_comment_the_project_wrote_inside_a_value_conflicts_where_it_would_be_lost()
             Format::Json,
             "{\n  \"x\": [\n    \"a\", // the first\n    \"b\"\n  ]\n}\n",
         ),
+        (Format::Yaml, "x:\n  - a # the first\n  - b\n"),
     ] {
-        let mut project = Project::new(format, None);
-        project.apply(list());
-        project.write(commented);
-        assert_eq!(
-            project.conflicts(table()),
-            causes([("x.k", COMMENTED)]),
-            "{format:?}"
-        );
-        project.apply(set());
-        assert!(project.text().contains("the first"), "{}", project.text());
-        assert_eq!(project.held("x"), Some(value(&json!(["a", "c"]))));
+        for (declared, held) in [(table(), json!({ "k": 1 })), (set(), json!(["a", "c"]))] {
+            let mut project = Project::new(format, None);
+            project.apply(list());
+            project.write(commented);
+            project.apply(declared);
+            assert!(project.text().contains("the first"), "{}", project.text());
+            assert_eq!(project.held("x"), Some(value(&held)));
+        }
     }
+    let mut project = Project::new(Format::Json, None);
+    project.apply(list());
+    project.write("{\"x\": [\"a\" /* the first */, \"b\"]}\n");
+    assert_eq!(project.conflicts(table()), causes([("x.k", COMMENTED)]));
 }
 
 #[test]

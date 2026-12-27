@@ -53,8 +53,8 @@ pub enum ValueCause {
     ForeignEdit,
     /// Another writer deleted a recorded value.
     ForeignDeletion,
-    /// An owned compound value to replace or remove holds a comment; a YAML value only to
-    /// remove, since a YAML replace keeps the comments inside.
+    /// An owned compound value to remove holds a comment, or one to replace holds a comment no
+    /// line around it can take.
     InnerComment,
 }
 
@@ -234,7 +234,7 @@ fn plan_target(read: &TargetSnapshot, force: &Force) -> Result<TargetPlan, PlanE
     let units = derive(&target.schema, &target.declaration, document, target.format);
     let recorded = by_parts(recorded, &units, target.format);
     let forcing = Forcing::of(force, &target.file);
-    let mut planner = Planner::new(document, target.format, forcing, &recorded, &units);
+    let mut planner = Planner::new(document, bytes, target.format, forcing, &recorded, &units);
     planner.plan();
 
     let mut edits = planner.edits();
@@ -576,6 +576,7 @@ impl Kept {
 
 struct Planner<'a> {
     document: &'a Document,
+    bytes: &'a [u8],
     format: Format,
     force: Forcing<'a>,
     units: &'a [Unit],
@@ -606,6 +607,7 @@ struct Planner<'a> {
 impl<'a> Planner<'a> {
     fn new(
         document: &'a Document,
+        bytes: &'a [u8],
         format: Format,
         force: Forcing<'a>,
         recorded: &'a Record,
@@ -626,6 +628,7 @@ impl<'a> Planner<'a> {
             .collect();
         Self {
             document,
+            bytes,
             format,
             force,
             units,
@@ -1080,9 +1083,7 @@ impl<'a> Planner<'a> {
 
     /// Whether writing `value` at `at` loses a comment the tool does not own.
     fn loses_comment(&self, at: &[Step], value: &Value) -> bool {
-        self.comments_inside(at)
-            && value_at(&self.document.value, at)
-                .is_some_and(|held| !self.format.keeps_inner_comments(held, value))
+        self.comments_inside(at) && format::loses_comment(self.format, self.bytes, at, value)
     }
 
     /// Whether a comment the tool does not own sits inside the value at `at`.
@@ -1113,7 +1114,7 @@ impl<'a> Planner<'a> {
             .any(|(position, notes)| {
                 let inside = position.len() > at.len();
                 let above = notes.above.iter();
-                notes.loose > 0
+                !notes.loose.is_empty()
                     || (inside
                         && above
                             .into_iter()
@@ -1500,7 +1501,7 @@ fn expected(read: &Value, edits: &[Edit]) -> Option<Value> {
                     _ => return None,
                 }
             }
-            Edit::Uncomment { .. } | Edit::Comment { .. } => {}
+            Edit::Uncomment { .. } | Edit::Comment { .. } | Edit::Carry { .. } => {}
         }
     }
     Some(document)

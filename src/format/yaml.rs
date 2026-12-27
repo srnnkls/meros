@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use saphyr_parser::{Event, Parser, ScalarStyle, Span, StrInput, Tag};
 
-use super::{Document, Edit, Notes, Step, body};
+use super::{Document, Edit, Notes, Step, body, places};
 use crate::comment::Slot;
 use crate::error::{FormatError, YamlFeature};
 use crate::value::Value;
@@ -13,7 +13,7 @@ use crate::value::Value;
 /// values whose first line ends in a comment; duplicate keys make it unsupported, so it
 /// marks none.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Document, FormatError> {
-    let root = read(bytes)?;
+    let root = read(utf8(bytes)?)?;
     let mut commented = BTreeSet::new();
     let mut annotated = BTreeSet::new();
     mark(&root, &mut Vec::new(), &mut commented, &mut annotated);
@@ -32,118 +32,151 @@ pub(crate) fn edit<'a>(
     bytes: &[u8],
     edits: impl IntoIterator<Item = &'a Edit>,
 ) -> Result<Vec<u8>, FormatError> {
-    let mut root = read(bytes)?;
+    let mut text = utf8(bytes)?.to_owned();
     for edit in edits {
-        apply(&mut root, edit).ok_or(FormatError::UnfitEdit)?;
+        let root = read(&text)?;
+        let page = Page::new(&text, &root, edit);
+        let changes = page.changes(edit).ok_or(FormatError::UnfitEdit)?;
+        text = page.with(changes);
     }
-    let mut text = String::new();
-    document(&mut text, &root);
     Ok(text.into_bytes())
 }
 
 pub(crate) fn encodable(value: &Value) -> bool {
-    encode(value).is_some()
+    flow(value).is_some()
 }
 
-/// A YAML node in document order, each scalar with the YAML text it is written as: a read
-/// scalar's source text where that stays on one line or is a block scalar's, else its rendering.
+fn utf8(bytes: &[u8]) -> Result<&str, FormatError> {
+    std::str::from_utf8(bytes).map_err(syntax)
+}
+
+fn syntax(error: impl Display) -> FormatError {
+    FormatError::Syntax {
+        message: error.to_string(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Style {
+    Block,
+    Flow,
+    /// The one member of a flow list's element written without braces.
+    Pair,
+}
+
 enum Node {
-    Map(Vec<(Key, Entry)>),
-    List(Vec<Entry>),
-    Scalar { value: Value, text: String },
+    Map(Vec<(Key, Entry)>, Style),
+    List(Vec<Entry>, Style),
+    /// A `|` or `>` scalar, whose header line may end in a comment.
+    Block(String),
+    Scalar(Value),
 }
 
 impl Node {
     fn into_value(self) -> Value {
         match self {
-            Self::Map(members) => Value::Map(
+            Self::Map(members, _) => Value::Map(
                 members
                     .into_iter()
                     .map(|(key, member)| (key.text, member.node.into_value()))
                     .collect(),
             ),
-            Self::List(elements) => Value::List(
+            Self::List(elements, _) => Value::List(
                 elements
                     .into_iter()
                     .map(|element| element.node.into_value())
                     .collect(),
             ),
-            Self::Scalar { value, .. } => value,
+            Self::Block(text) => Value::String(text),
+            Self::Scalar(value) => value,
         }
     }
 
     fn children(&self) -> Vec<(Step, &Entry)> {
         match self {
-            Self::Map(members) => members
+            Self::Map(members, _) => members
                 .iter()
                 .map(|(key, member)| (Step::Key(key.text.clone()), member))
                 .collect(),
-            Self::List(elements) => elements
+            Self::List(elements, _) => elements
                 .iter()
                 .enumerate()
                 .map(|(index, element)| (Step::Index(index), element))
                 .collect(),
-            Self::Scalar { .. } => Vec::new(),
+            Self::Block(_) | Self::Scalar(_) => Vec::new(),
         }
     }
 
-    fn is_block(&self) -> bool {
+    fn entries(&self) -> Vec<&Entry> {
         match self {
-            Self::Map(members) => !members.is_empty(),
-            Self::List(elements) => !elements.is_empty(),
-            Self::Scalar { .. } => false,
+            Self::Map(members, _) => members.iter().map(|(_, member)| member).collect(),
+            Self::List(elements, _) => elements.iter().collect(),
+            Self::Block(_) | Self::Scalar(_) => Vec::new(),
         }
+    }
+
+    fn style(&self) -> Option<Style> {
+        match self {
+            Self::Map(_, style) | Self::List(_, style) => Some(*style),
+            Self::Block(_) | Self::Scalar(_) => None,
+        }
+    }
+
+    fn is_block_collection(&self) -> bool {
+        self.style() == Some(Style::Block)
     }
 }
 
-/// A mapping key: a plain key is written back as read, any other quoted where needed.
 struct Key {
     text: String,
     plain: bool,
 }
 
 impl Key {
-    fn new(text: String) -> Self {
-        Self { text, plain: false }
-    }
-}
-
-/// The document root, a map member or a list element, with the comments that go with it.
-struct Entry {
-    node: Node,
-    comments: Comments,
-}
-
-impl Entry {
-    fn new(node: Node) -> Self {
-        Self {
-            node,
-            comments: Comments::default(),
+    fn written(&self) -> String {
+        if self.plain {
+            self.text.clone()
+        } else {
+            string(&self.text)
         }
     }
 }
 
-/// Comment lines above an entry, comments ending its first line, and comment lines below it.
+/// The document root, a map member or a list element, by its byte positions in the text.
+struct Entry {
+    /// Its key or the `?` before it, its `-`, or in a flow list its value.
+    start: usize,
+    /// The end of its `:` or `-`; `None` for a key without one.
+    head: Option<usize>,
+    /// Its value; empty for a null left out.
+    span: Range<usize>,
+    node: Node,
+    comments: Comments,
+}
+
+#[derive(Clone)]
+struct Comment {
+    span: Range<usize>,
+    text: String,
+}
+
+/// Comment lines above an entry, comments ending its first line, and those `below` its last
+/// entry, before the closing bracket or the end of the document.
 #[derive(Default)]
 struct Comments {
-    above: Vec<String>,
-    trailing: Vec<String>,
-    below: Vec<String>,
+    above: Vec<Comment>,
+    trailing: Vec<Comment>,
+    below: Vec<Comment>,
 }
 
 impl Comments {
     fn is_empty(&self) -> bool {
         self.above.is_empty() && self.trailing.is_empty() && self.below.is_empty()
     }
-
-    fn into_lines(self) -> Vec<String> {
-        [self.above, self.trailing, self.below].concat()
-    }
 }
 
-/// The single document of `bytes` with its comments; an empty stream is an empty map.
-fn read(bytes: &[u8]) -> Result<Entry, FormatError> {
-    let text = std::str::from_utf8(bytes).map_err(syntax)?;
+/// The single document of `text` with its comments; an empty stream is an empty map.
+fn read(text: &str) -> Result<Entry, FormatError> {
     let mut reader = Reader {
         text,
         offsets: text
@@ -153,9 +186,10 @@ fn read(bytes: &[u8]) -> Result<Entry, FormatError> {
             .collect(),
         events: Parser::new_from_str(text),
         scalars: Vec::new(),
-        starts: Vec::new(),
+        begun: Vec::new(),
+        open: Vec::new(),
     };
-    let mut root = Entry::new(reader.stream()?);
+    let mut root = reader.stream()?;
     assign(&mut root, &mut reader.attach().into_iter());
     Ok(root)
 }
@@ -164,17 +198,17 @@ fn read(bytes: &[u8]) -> Result<Entry, FormatError> {
 fn assign(entry: &mut Entry, comments: &mut impl Iterator<Item = Comments>) {
     entry.comments = comments.next().unwrap_or_default();
     match &mut entry.node {
-        Node::Map(members) => {
+        Node::Map(members, _) => {
             for (_, member) in members {
                 assign(member, comments);
             }
         }
-        Node::List(elements) => {
+        Node::List(elements, _) => {
             for element in elements {
                 assign(element, comments);
             }
         }
-        Node::Scalar { .. } => {}
+        Node::Block(_) | Node::Scalar(_) => {}
     }
 }
 
@@ -202,38 +236,27 @@ fn mark(
 }
 
 /// Notes the comments of `entry` and of every entry inside it by position; comment lines
-/// below an entry count as loose in its parent.
+/// below an entry count as loose in it.
 fn note(entry: &Entry, at: &mut Vec<Step>, notes: &mut BTreeMap<Vec<Step>, Notes>) {
-    let mut loose = 0;
     for (step, child) in entry.node.children() {
-        loose += child.comments.below.len();
         at.push(step);
         note(child, at, notes);
         at.pop();
     }
-    let mut trailing = entry
-        .comments
-        .trailing
-        .iter()
-        .map(|comment| body(comment, "#"));
-    let found = Notes {
-        above: entry
-            .comments
-            .above
+    let texts = |comments: &[Comment]| -> Vec<String> {
+        comments
             .iter()
-            .map(|comment| body(comment, "#").to_owned())
-            .collect(),
-        trailing: trailing.next().map(str::to_owned),
-        loose: loose + trailing.count(),
+            .map(|comment| comment.text.clone())
+            .collect()
+    };
+    let mut trailing = texts(&entry.comments.trailing).into_iter();
+    let found = Notes {
+        above: texts(&entry.comments.above),
+        trailing: trailing.next(),
+        loose: trailing.chain(texts(&entry.comments.below)).collect(),
     };
     if found != Notes::default() {
         notes.insert(at.clone(), found);
-    }
-}
-
-fn syntax(error: impl Display) -> FormatError {
-    FormatError::Syntax {
-        message: error.to_string(),
     }
 }
 
@@ -242,10 +265,19 @@ struct Reader<'input> {
     /// The byte offset of each character position, and the text's length last.
     offsets: Vec<usize>,
     events: Parser<'input, StrInput<'input>>,
-    /// Character ranges of scalar content, where a `#` starts no comment.
+    /// Byte ranges of scalar content, where a `#` starts no comment.
     scalars: Vec<Range<usize>>,
-    /// The character position where each entry starts, in document order, so ascending.
-    starts: Vec<usize>,
+    /// Each entry in document order, so with ascending starts.
+    begun: Vec<Begun>,
+    /// The entries whose brackets are open.
+    open: Vec<usize>,
+}
+
+struct Begun {
+    start: usize,
+    brackets: Option<Range<usize>>,
+    /// The entry whose brackets this one is in.
+    within: Option<usize>,
 }
 
 impl<'input> Reader<'input> {
@@ -256,103 +288,220 @@ impl<'input> Reader<'input> {
             .map_err(syntax)
     }
 
-    fn stream(&mut self) -> Result<Node, FormatError> {
+    fn stream(&mut self) -> Result<Entry, FormatError> {
         self.next()?;
-        let root = match self.next()?.0 {
+        let (event, span) = self.next()?;
+        let after = match event {
             Event::StreamEnd => {
-                self.starts.push(0);
-                return Ok(Node::Map(Vec::new()));
+                let end = self.text.len();
+                self.begin(end);
+                return Ok(Entry {
+                    start: end,
+                    head: None,
+                    span: end..end,
+                    node: Node::Map(Vec::new(), Style::Block),
+                    comments: Comments::default(),
+                });
             }
-            Event::DocumentStart(_) => {
-                let (event, span) = self.next()?;
-                self.starts.push(span.start.index());
-                self.node(event, span)?
-            }
+            Event::DocumentStart(true) => self.offsets[span.end.index()],
+            Event::DocumentStart(false) => 0,
             event => return Err(syntax(format_args!("unexpected {event:?}"))),
         };
+        let start = self.skip(after, false);
+        self.begin(start);
+        let event = self.next()?;
+        let (node, span) = self.node(event, after, false)?;
         self.next()?;
         match self.next()?.0 {
-            Event::StreamEnd => Ok(root),
+            Event::StreamEnd => Ok(Entry {
+                start,
+                head: None,
+                span,
+                node,
+                comments: Comments::default(),
+            }),
             _ => Err(FormatError::UnsupportedYaml(YamlFeature::MultipleDocuments)),
         }
     }
 
-    fn node(&mut self, event: Event<'input>, span: Span) -> Result<Node, FormatError> {
+    fn begin(&mut self, start: usize) {
+        self.begun.push(Begun {
+            start,
+            brackets: None,
+            within: self.open.last().copied(),
+        });
+    }
+
+    fn open(&mut self, style: Style) {
+        if style == Style::Flow {
+            self.open.push(self.begun.len() - 1);
+        }
+    }
+
+    /// The end of a collection that starts at `start` and whose last entry ends at `last`; the
+    /// parser reports a closing bracket after a comma at the comma.
+    fn close(&mut self, style: Style, start: usize, last: usize) -> usize {
+        if style != Style::Flow {
+            return last;
+        }
+        let end = self.skip(last, true) + 1;
+        if let Some(entry) = self.open.pop() {
+            self.begun[entry].brackets = Some(start..end);
+        }
+        end
+    }
+
+    /// The first byte from `at` on that is neither white space nor in a comment, nor a comma
+    /// between `flow` entries.
+    fn skip(&self, at: usize, flow: bool) -> usize {
+        let mut comment = false;
+        self.text[at..]
+            .char_indices()
+            .find(|(_, char)| {
+                match char {
+                    '\n' => comment = false,
+                    '#' => comment = true,
+                    _ => {}
+                }
+                !(comment || char.is_whitespace() || flow && *char == ',')
+            })
+            .map_or(self.text.len(), |(offset, _)| at + offset)
+    }
+
+    /// The node of `event` in a value starting after `after`, and its byte range.
+    fn node(
+        &mut self,
+        (event, span): (Event<'input>, Span),
+        after: usize,
+        in_flow: bool,
+    ) -> Result<(Node, Range<usize>), FormatError> {
         match event {
             Event::Scalar(text, style, anchor, tag) => {
                 bare(anchor, tag.as_deref())?;
-                let end = self.cover(span, style);
-                let source = &self.text[self.offsets[span.start.index()]..self.offsets[end]];
-                let kept = match style {
-                    ScalarStyle::Literal | ScalarStyle::Folded => block_text(source, &text),
-                    _ => (!source.contains('\n')).then(|| source.to_owned()),
-                };
-                let value = match style {
-                    ScalarStyle::Plain => resolve(&text),
-                    _ => Value::String(text.into_owned()),
-                };
-                match kept {
-                    Some(text) => Ok(Node::Scalar { value, text }),
-                    None => encode(&value)
-                        .ok_or_else(|| syntax(format_args!("unwritable scalar {value:?}"))),
+                if style == ScalarStyle::Plain && text.is_empty() {
+                    return Ok((Node::Scalar(Value::Null), after..after));
                 }
+                let span = self.cover(span, style);
+                let node = match style {
+                    ScalarStyle::Plain => Node::Scalar(resolve(&text)),
+                    ScalarStyle::Literal | ScalarStyle::Folded => Node::Block(text.into_owned()),
+                    ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted => {
+                        Node::Scalar(Value::String(text.into_owned()))
+                    }
+                };
+                Ok((node, span))
             }
             Event::SequenceStart(anchor, tag) => {
                 bare(anchor, tag.as_deref())?;
-                let mut elements = Vec::new();
-                loop {
-                    match self.next()? {
-                        (Event::SequenceEnd, _) => return Ok(Node::List(elements)),
-                        (event, span) => {
-                            self.starts.push(span.start.index());
-                            elements.push(Entry::new(self.node(event, span)?));
-                        }
-                    }
-                }
+                let style = Self::style(span, in_flow);
+                self.elements(self.skip(after, in_flow), style)
             }
             Event::MappingStart(anchor, tag) => {
                 bare(anchor, tag.as_deref())?;
-                let mut members = Vec::new();
-                let mut texts = BTreeSet::new();
-                let mut values = BTreeSet::new();
-                loop {
-                    let key = match self.next()? {
-                        (Event::MappingEnd, _) => return Ok(Node::Map(members)),
-                        (Event::Scalar(key, style, anchor, tag), span) => {
-                            bare(anchor, tag.as_deref())?;
-                            self.starts.push(span.start.index());
-                            self.cover(span, style);
-                            Key {
-                                text: key.into_owned(),
-                                plain: style == ScalarStyle::Plain,
-                            }
-                        }
-                        (Event::Alias(_), _) => {
-                            return Err(FormatError::UnsupportedYaml(YamlFeature::Alias));
-                        }
-                        _ => return Err(syntax("a mapping key that is no scalar")),
-                    };
-                    let value = if key.plain {
-                        resolve(&key.text)
-                    } else {
-                        Value::String(key.text.clone())
-                    };
-                    let value = render(&value)
-                        .ok_or_else(|| syntax(format_args!("unwritable key {value:?}")))?;
-                    if !texts.insert(key.text.clone()) || !values.insert(value) {
-                        return Err(FormatError::UnsupportedYaml(YamlFeature::DuplicateKey));
-                    }
-                    let (event, span) = self.next()?;
-                    members.push((key, Entry::new(self.node(event, span)?)));
-                }
+                let style = Self::style(span, in_flow);
+                self.members(self.skip(after, in_flow), style)
             }
             Event::Alias(_) => Err(FormatError::UnsupportedYaml(YamlFeature::Alias)),
             event => Err(syntax(format_args!("unexpected {event:?}"))),
         }
     }
 
-    /// Whether the character position `index` is inside a scalar's content; scalars are
-    /// recorded in document order.
+    /// The parser reports an empty range where a collection has no bracket.
+    fn style(span: Span, in_flow: bool) -> Style {
+        match (span.start.index() == span.end.index(), in_flow) {
+            (false, _) => Style::Flow,
+            (true, true) => Style::Pair,
+            (true, false) => Style::Block,
+        }
+    }
+
+    fn elements(
+        &mut self,
+        start: usize,
+        style: Style,
+    ) -> Result<(Node, Range<usize>), FormatError> {
+        let in_flow = style != Style::Block;
+        let mut elements: Vec<Entry> = Vec::new();
+        let mut end = start + usize::from(style == Style::Flow);
+        self.open(style);
+        loop {
+            let (event, span) = self.next()?;
+            if event == Event::SequenceEnd {
+                let end = self.close(style, start, end);
+                return Ok((Node::List(elements, style), start..end));
+            }
+            let start = self.skip(end, in_flow);
+            let head = start + usize::from(!in_flow);
+            self.begin(start);
+            let (node, span) = self.node((event, span), head, in_flow)?;
+            end = span.end;
+            elements.push(Entry {
+                start,
+                head: Some(head),
+                span,
+                node,
+                comments: Comments::default(),
+            });
+        }
+    }
+
+    fn members(&mut self, start: usize, style: Style) -> Result<(Node, Range<usize>), FormatError> {
+        let in_flow = style != Style::Block;
+        let mut members = Vec::new();
+        let mut texts = BTreeSet::new();
+        let mut values = BTreeSet::new();
+        let mut end = start + usize::from(style == Style::Flow);
+        self.open(style);
+        loop {
+            let (key, key_end) = match self.next()? {
+                (Event::MappingEnd, _) => {
+                    let end = self.close(style, start, end);
+                    return Ok((Node::Map(members, style), start..end));
+                }
+                (Event::Scalar(key, style, anchor, tag), span) => {
+                    bare(anchor, tag.as_deref())?;
+                    let span = self.cover(span, style);
+                    let plain = style == ScalarStyle::Plain;
+                    let text = key.into_owned();
+                    (Key { text, plain }, span.end)
+                }
+                (Event::Alias(_), _) => {
+                    return Err(FormatError::UnsupportedYaml(YamlFeature::Alias));
+                }
+                _ => return Err(syntax("a mapping key that is no scalar")),
+            };
+            let value = if key.plain {
+                resolve(&key.text)
+            } else {
+                Value::String(key.text.clone())
+            };
+            let value =
+                render(&value).ok_or_else(|| syntax(format_args!("unwritable key {value:?}")))?;
+            if !texts.insert(key.text.clone()) || !values.insert(value) {
+                return Err(FormatError::UnsupportedYaml(YamlFeature::DuplicateKey));
+            }
+            let start = self.skip(end, in_flow);
+            self.begin(start);
+            let colon = self.skip(key_end, false);
+            let head = self.text[colon..].starts_with(':').then_some(colon + 1);
+            let event = self.next()?;
+            let (node, span) = self.node(event, head.unwrap_or(key_end), in_flow)?;
+            end = span.end;
+            members.push((
+                key,
+                Entry {
+                    start,
+                    head,
+                    span,
+                    node,
+                    comments: Comments::default(),
+                },
+            ));
+        }
+    }
+
+    /// Whether the byte position `index` is inside a scalar's content; scalars are recorded in
+    /// document order.
     fn in_scalar(&self, index: usize) -> bool {
         let after = self.scalars.partition_point(|scalar| scalar.start <= index);
         after
@@ -360,85 +509,95 @@ impl<'input> Reader<'input> {
             .is_some_and(|last| self.scalars[last].contains(&index))
     }
 
-    /// The text from the character position `start` on.
-    fn from(&self, start: usize) -> &'input str {
-        &self.text[self.offsets[start]..]
-    }
-
     /// Records a scalar's content, where a block scalar's header line and the rest of a quoted
-    /// scalar's last line may end in a comment; the position where the scalar ends.
-    fn cover(&mut self, span: Span, style: ScalarStyle) -> usize {
-        let mut start = span.start.index();
-        let mut end = span.end.index();
-        match style {
+    /// scalar's last line may end in a comment; the scalar's byte range, without the line
+    /// break ending it and the blank lines a block scalar drops.
+    fn cover(&mut self, span: Span, style: ScalarStyle) -> Range<usize> {
+        let start = self.offsets[span.start.index()];
+        let end = self.offsets[span.end.index()];
+        let source = &self.text[start..end];
+        let (content, end) = match style {
             ScalarStyle::Literal | ScalarStyle::Folded => {
-                start += self
-                    .from(start)
-                    .chars()
-                    .position(|char| char == '\n')
-                    .unwrap_or_default();
+                let header = source.find('\n').unwrap_or(source.len());
+                let keeps = source[..header]
+                    .split('#')
+                    .next()
+                    .is_some_and(|indicators| indicators.contains('+'));
+                let last = if keeps {
+                    source.strip_suffix('\n').unwrap_or(source).len()
+                } else {
+                    let filled = source.trim_end().len();
+                    source[filled..]
+                        .find('\n')
+                        .map_or(source.len(), |line| filled + line)
+                };
+                (start + header, start + last)
             }
             ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted => {
-                let quote = if style == ScalarStyle::SingleQuoted {
-                    '\''
-                } else {
-                    '"'
-                };
-                let mut chars = (start + 1..).zip(self.from(start + 1).chars()).peekable();
-                while let Some((index, char)) = chars.next() {
-                    if quote == '"' && char == '\\' {
-                        chars.next();
-                    } else if char == quote {
-                        if quote == '\'' && chars.next_if(|(_, next)| *next == '\'').is_some() {
-                            continue;
-                        }
-                        end = index + 1;
-                        break;
-                    }
-                }
+                (start, start + quoted(source, style))
             }
-            ScalarStyle::Plain => {}
-        }
-        self.scalars.push(start..end);
-        end
+            ScalarStyle::Plain => (start, end),
+        };
+        self.scalars.push(content..end.max(content));
+        start..end
     }
 
-    /// Each entry's comments: a comment alone on its line goes above the next entry, any
-    /// other trails the entry before it; comments after the last entry go below the root.
+    /// Each entry's comments: a comment alone on its line goes above the next entry in the same
+    /// brackets, any other trails the entry that ends before it; one with neither goes below
+    /// the entry around it.
     fn attach(&self) -> Vec<Comments> {
-        let mut comments: Vec<Comments> = self.starts.iter().map(|_| Comments::default()).collect();
-        for (position, alone, text) in self.comments() {
-            let next = self.starts.partition_point(|start| *start < position);
-            let trailed = next.checked_sub(1).filter(|_| !alone);
-            let above = match (next < self.starts.len()).then_some(next) {
-                Some(0) if self.starts.get(1) == self.starts.first() => Some(1),
-                above => above,
+        let mut comments: Vec<Comments> = self.begun.iter().map(|_| Comments::default()).collect();
+        for (alone, comment) in self.comments() {
+            let at = comment.span.start;
+            let next = self.begun.partition_point(|entry| entry.start < at);
+            let ended = |entry: usize| {
+                let brackets = self.begun[entry].brackets.as_ref();
+                brackets.is_some_and(|brackets| brackets.end <= at)
             };
-            match (trailed, above) {
-                (Some(entry), _) => comments[entry].trailing.push(text),
-                (None, Some(entry)) => comments[entry].above.push(text),
-                (None, None) => comments[0].below.push(text),
+            let before = next.checked_sub(1).map(|mut entry| {
+                while let Some(around) = self.begun[entry].within.filter(|around| ended(*around)) {
+                    entry = around;
+                }
+                entry
+            });
+            let opened = before.filter(|entry| {
+                let brackets = self.begun[*entry].brackets.as_ref();
+                brackets.is_some_and(|brackets| brackets.contains(&at))
+            });
+            let around = opened.or_else(|| before.and_then(|entry| self.begun[entry].within));
+            let next = match (next, self.begun.get(1)) {
+                (0, Some(first)) if first.start == self.begun[0].start => 1,
+                _ => next,
+            };
+            let above = self.begun.get(next).is_some_and(|entry| {
+                let brackets = around.and_then(|around| self.begun[around].brackets.as_ref());
+                brackets.is_none_or(|brackets| entry.start < brackets.end)
+            });
+            match (alone, before) {
+                (false, Some(entry)) if opened.is_none() => comments[entry].trailing.push(comment),
+                (true, _) if above => comments[next].above.push(comment),
+                _ => comments[around.unwrap_or(0)].below.push(comment),
             }
         }
         comments
     }
 
-    /// Each comment's position, whether it stands alone on its line, and its text: a `#`
-    /// outside every scalar starts one, as anchors, aliases and tags are refused.
-    fn comments(&self) -> Vec<(usize, bool, String)> {
+    /// Each comment and whether it stands alone on its line: a `#` outside every scalar starts
+    /// one, as anchors, aliases and tags are refused.
+    fn comments(&self) -> Vec<(bool, Comment)> {
         let mut comments = Vec::new();
         let mut alone = true;
-        let mut chars = self.text.chars().enumerate();
-        while let Some((index, char)) = chars.next() {
+        let mut chars = self.text.char_indices();
+        while let Some((start, char)) = chars.next() {
             match char {
                 '\n' => alone = true,
-                '#' if !self.in_scalar(index) => {
-                    let text: String = chars
-                        .by_ref()
-                        .map(|(_, char)| char)
-                        .take_while(|char| *char != '\n')
-                        .collect();
-                    comments.push((index, alone, format!("#{}", text.trim_end())));
+                '#' if !self.in_scalar(start) => {
+                    let line = self.text[start..].lines().next().unwrap_or_default();
+                    let line = line.trim_end();
+                    let span = start..start + line.len();
+                    let text = body(line, "#").to_owned();
+                    comments.push((alone, Comment { span, text }));
+                    chars.by_ref().find(|(_, char)| *char == '\n');
                     alone = true;
                 }
                 char if !char.is_whitespace() => alone = false,
@@ -449,45 +608,26 @@ impl<'input> Reader<'input> {
     }
 }
 
-/// A block scalar's header and its body lines without their indentation, which the writer
-/// indents to the scalar's new place; `None` when the header gives the indentation or the
-/// body would not read back as `content`.
-fn block_text(source: &str, content: &str) -> Option<String> {
-    let (header, body) = source.split_once('\n')?;
-    let header = header.split('#').next().unwrap_or_default().trim_end();
-    if header.contains(|char: char| char.is_ascii_digit()) {
-        return None;
-    }
-    let mut lines: Vec<&str> = body.split('\n').collect();
-    lines.pop();
-    if !header.contains('+') {
-        while lines.last().is_some_and(|line| line.trim().is_empty()) {
-            lines.pop();
+/// The length of the quoted scalar `source` starts with; the parser's range runs on to the end
+/// of the line.
+fn quoted(source: &str, style: ScalarStyle) -> usize {
+    let quote = if style == ScalarStyle::SingleQuoted {
+        '\''
+    } else {
+        '"'
+    };
+    let mut chars = source.char_indices().skip(1).peekable();
+    while let Some((offset, char)) = chars.next() {
+        if quote == '"' && char == '\\' {
+            chars.next();
+        } else if char == quote {
+            if quote == '\'' && chars.next_if(|(_, next)| *next == '\'').is_some() {
+                continue;
+            }
+            return offset + 1;
         }
     }
-    let indentation = lines
-        .iter()
-        .find(|line| !line.trim().is_empty())
-        .map_or(0, |line| line.len() - line.trim_start_matches(' ').len());
-    let lines: Vec<&str> = lines
-        .iter()
-        .map(|line| {
-            let spaces = line.len() - line.trim_start_matches(' ').len();
-            &line[spaces.min(indentation)..]
-        })
-        .collect();
-    let text = format!("{header}\n{}", lines.join("\n"));
-    let mut written = String::from("k: ");
-    scalar(&mut written, &text, &Comments::default(), 2);
-    let mut events = Parser::new_from_str(&written);
-    let read = std::iter::from_fn(|| events.next_event())
-        .filter_map(Result::ok)
-        .filter_map(|(event, _)| match event {
-            Event::Scalar(text, ..) => Some(text),
-            _ => None,
-        })
-        .nth(1)?;
-    (read == content).then_some(text)
+    source.len()
 }
 
 /// Refuses a node carrying an anchor or a tag.
@@ -565,27 +705,6 @@ fn float(text: &str) -> Option<f64> {
     }
 }
 
-fn encode(value: &Value) -> Option<Node> {
-    Some(match value {
-        Value::Map(members) => Node::Map(
-            members
-                .iter()
-                .map(|(key, member)| Some((Key::new(key.clone()), Entry::new(encode(member)?))))
-                .collect::<Option<_>>()?,
-        ),
-        Value::List(elements) => Node::List(
-            elements
-                .iter()
-                .map(|element| encode(element).map(Entry::new))
-                .collect::<Option<_>>()?,
-        ),
-        scalar => Node::Scalar {
-            text: render(scalar)?,
-            value: scalar.clone(),
-        },
-    })
-}
-
 /// A scalar `value` as YAML text that reads back as that value.
 fn render(value: &Value) -> Option<String> {
     Some(match value {
@@ -638,375 +757,673 @@ fn string(text: &str) -> String {
     quoted
 }
 
-/// Writes the document with its comments, each line ending in a newline.
-fn document(out: &mut String, root: &Entry) {
-    lines(out, &root.comments.above, 0);
-    if root.node.is_block() {
-        lines(out, &root.comments.trailing, 0);
-        block(out, &root.node, 0);
-    } else {
-        scalar(out, inline(&root.node), &root.comments, 2);
-    }
-    lines(out, &root.comments.below, 0);
-}
-
-fn lines(out: &mut String, comments: &[String], indent: usize) {
-    for comment in comments {
-        out.push_str(&" ".repeat(indent));
-        out.push_str(comment);
-        out.push('\n');
-    }
-}
-
-/// Writes a scalar's text and the comments ending its line; a block scalar's body follows on
-/// the next lines at `indent`.
-fn scalar(out: &mut String, text: &str, comments: &Comments, indent: usize) {
-    let (header, body) = text
-        .split_once('\n')
-        .map_or((text, None), |(header, body)| (header, Some(body)));
-    out.push_str(header);
-    trail(out, comments);
-    out.push('\n');
-    for line in body.into_iter().flat_map(|body| body.split('\n')) {
-        if !line.is_empty() {
-            out.push_str(&" ".repeat(indent));
-            out.push_str(line);
+/// `value` on one line, in flow style where it is compound.
+fn flow(value: &Value) -> Option<String> {
+    Some(match value {
+        Value::Map(members) => {
+            let members: Option<Vec<String>> = members
+                .iter()
+                .map(|(key, member)| Some(format!("{}: {}", string(key), flow(member)?)))
+                .collect();
+            format!("{{{}}}", members?.join(", "))
         }
-        out.push('\n');
-    }
-}
-
-fn trail(out: &mut String, comments: &Comments) {
-    for comment in &comments.trailing {
-        out.push(' ');
-        out.push_str(comment);
-    }
-}
-
-/// Writes `node` in block style at `indent`, each line ending in a newline.
-fn block(out: &mut String, node: &Node, indent: usize) {
-    let pad = " ".repeat(indent);
-    match node {
-        Node::Map(members) if node.is_block() => {
-            for (key, member) in members {
-                lines(out, &member.comments.above, indent);
-                out.push_str(&pad);
-                if key.plain {
-                    out.push_str(&key.text);
-                } else {
-                    out.push_str(&string(&key.text));
-                }
-                out.push(':');
-                if member.node.is_block() {
-                    trail(out, &member.comments);
-                    out.push('\n');
-                    block(out, &member.node, indent + 2);
-                } else {
-                    out.push(' ');
-                    scalar(out, inline(&member.node), &member.comments, indent + 2);
-                }
-                lines(out, &member.comments.below, indent);
-            }
+        Value::List(elements) => {
+            let elements: Option<Vec<String>> = elements.iter().map(flow).collect();
+            format!("[{}]", elements?.join(", "))
         }
-        Node::List(elements) if node.is_block() => {
-            for element in elements {
-                lines(out, &element.comments.above, indent);
-                out.push_str(&pad);
-                out.push('-');
-                if element.node.is_block() {
-                    let mut nested = String::new();
-                    block(&mut nested, &element.node, indent + 2);
-                    let first = &nested[indent + 2..];
-                    if element.comments.trailing.is_empty() && !first.starts_with('#') {
-                        out.push(' ');
-                        out.push_str(first);
-                    } else {
-                        trail(out, &element.comments);
-                        out.push('\n');
-                        out.push_str(&nested);
-                    }
-                } else {
-                    out.push(' ');
-                    scalar(out, inline(&element.node), &element.comments, indent + 2);
-                }
-                lines(out, &element.comments.below, indent);
-            }
-        }
-        _ => {
-            out.push_str(&pad);
-            out.push_str(inline(node));
-            out.push('\n');
-        }
-    }
-}
-
-/// A scalar's text, or an empty container in flow style.
-fn inline(node: &Node) -> &str {
-    match node {
-        Node::Map(_) => "{}",
-        Node::List(_) => "[]",
-        Node::Scalar { text, .. } => text,
-    }
-}
-
-fn apply(root: &mut Entry, edit: &Edit) -> Option<()> {
-    match edit {
-        Edit::Replace { at, value } => replace(locate(root, at)?, encode(value)?),
-        Edit::Create { at, value } => create(root, at, encode(value)?)?,
-        Edit::Remove { at } => remove(root, at)?,
-        Edit::Uncomment { at, slot, text } => {
-            let comments = &mut locate(root, at)?.comments;
-            let lines = match slot {
-                Slot::Above => &mut comments.above,
-                Slot::Trailing => &mut comments.trailing,
-            };
-            if let Some(index) = lines.iter().position(|line| body(line, "#") == text) {
-                lines.remove(index);
-            }
-        }
-        Edit::Comment { at, slot, text } => {
-            let comments = &mut locate(root, at)?.comments;
-            let line = if text.is_empty() {
-                "#".to_owned()
-            } else {
-                format!("# {text}")
-            };
-            match slot {
-                Slot::Above => comments.above.push(line),
-                Slot::Trailing if comments.trailing.is_empty() => comments.trailing.push(line),
-                Slot::Trailing => {}
-            }
-        }
-    }
-    Some(())
-}
-
-/// Puts `node` in `entry`'s place keeping the comments inside the old node: a map member
-/// keeps its comments by key, a list element by an equal element or else by its position,
-/// and the comments of what is gone move to a neighbour.
-fn replace(entry: &mut Entry, node: Node) {
-    let old = std::mem::replace(&mut entry.node, Node::List(Vec::new()));
-    let below = &mut entry.comments.below;
-    entry.node = match (old, node) {
-        (Node::Map(old), Node::Map(new)) => Node::Map(members(old, new, below)),
-        (Node::List(old), Node::List(new)) => Node::List(elements(old, new, below)),
-        (old @ Node::Scalar { .. }, new) if same(&old, &new) => old,
-        (old, new) => {
-            below.extend(inner(old));
-            new
-        }
-    };
-}
-
-fn members(
-    old: Vec<(Key, Entry)>,
-    new: Vec<(Key, Entry)>,
-    below: &mut Vec<String>,
-) -> Vec<(Key, Entry)> {
-    let mut new: Vec<Option<(Key, Entry)>> = new.into_iter().map(Some).collect();
-    let mut merged = Vec::new();
-    let mut gone = BTreeMap::new();
-    for (key, mut member) in old {
-        let fresh = new
-            .iter_mut()
-            .find(|slot| slot.as_ref().is_some_and(|(name, _)| name.text == key.text))
-            .and_then(Option::take);
-        match fresh {
-            Some((_, fresh)) => {
-                replace(&mut member, fresh.node);
-                merged.push((key, member));
-            }
-            None => gone
-                .entry(merged.len())
-                .or_insert_with(Vec::new)
-                .extend(comment_lines(member)),
-        }
-    }
-    merged.extend(new.into_iter().flatten());
-    rehome(
-        merged.iter_mut().map(|(_, member)| member).collect(),
-        gone,
-        below,
-    );
-    merged
-}
-
-fn elements(old: Vec<Entry>, new: Vec<Entry>, below: &mut Vec<String>) -> Vec<Entry> {
-    let mut old: Vec<Option<Entry>> = old.into_iter().map(Some).collect();
-    let mut matched: Vec<Option<Entry>> = new
-        .iter()
-        .map(|fresh| {
-            old.iter_mut()
-                .find(|slot| {
-                    slot.as_ref()
-                        .is_some_and(|held| same(&held.node, &fresh.node))
-                })
-                .and_then(Option::take)
-        })
-        .collect();
-    for (index, slot) in matched.iter_mut().enumerate() {
-        if slot.is_none() {
-            *slot = old.get_mut(index).and_then(Option::take);
-        }
-    }
-    let mut merged: Vec<Entry> = new
-        .into_iter()
-        .zip(matched)
-        .map(|(fresh, held)| match held {
-            Some(mut held) => {
-                replace(&mut held, fresh.node);
-                held
-            }
-            None => fresh,
-        })
-        .collect();
-    let mut gone = BTreeMap::new();
-    for (index, held) in old.into_iter().enumerate() {
-        if let Some(held) = held {
-            gone.entry(index.min(merged.len()))
-                .or_insert_with(Vec::new)
-                .extend(comment_lines(held));
-        }
-    }
-    rehome(merged.iter_mut().collect(), gone, below);
-    merged
-}
-
-/// Moves the comment lines gone at each position above the entry now there, else below the
-/// last entry, else below the container.
-fn rehome(
-    mut entries: Vec<&mut Entry>,
-    gone: BTreeMap<usize, Vec<String>>,
-    below: &mut Vec<String>,
-) {
-    for (position, moved) in gone {
-        if let Some(next) = entries.get_mut(position) {
-            next.comments.above.splice(0..0, moved);
-        } else if let Some(last) = entries.last_mut() {
-            last.comments.below.extend(moved);
-        } else {
-            below.extend(moved);
-        }
-    }
-}
-
-/// Every comment line of `entry` in document order.
-fn comment_lines(entry: Entry) -> Vec<String> {
-    let Comments {
-        above,
-        trailing,
-        below,
-    } = entry.comments;
-    [above, trailing, inner(entry.node), below].concat()
-}
-
-fn inner(node: Node) -> Vec<String> {
-    match node {
-        Node::Map(members) => members
-            .into_iter()
-            .flat_map(|(_, member)| comment_lines(member))
-            .collect(),
-        Node::List(elements) => elements.into_iter().flat_map(comment_lines).collect(),
-        Node::Scalar { .. } => Vec::new(),
-    }
-}
-
-/// Whether two nodes hold the same value.
-fn same(a: &Node, b: &Node) -> bool {
-    match (a, b) {
-        (Node::Map(a), Node::Map(b)) => {
-            a.len() == b.len()
-                && a.iter().all(|(key, member)| {
-                    b.iter().any(|(other, held)| {
-                        other.text == key.text && same(&member.node, &held.node)
-                    })
-                })
-        }
-        (Node::List(a), Node::List(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(&a.node, &b.node))
-        }
-        (Node::Scalar { value: a, .. }, Node::Scalar { value: b, .. }) => a == b,
-        _ => false,
-    }
-}
-
-/// Appends `value` at the end of its parent, creating missing parents around it.
-fn create(root: &mut Entry, at: &[Step], value: Node) -> Option<()> {
-    let (last, parents) = at.split_last()?;
-    let mut parent = &mut root.node;
-    for (depth, step) in parents.iter().enumerate() {
-        if child(parent, step).is_none() {
-            return append(parent, step, nest(&at[depth + 1..], value));
-        }
-        parent = &mut child(parent, step)?.node;
-    }
-    if matches!(last, Step::Key(_)) && child(parent, last).is_some() {
-        return None;
-    }
-    append(parent, last, value)
-}
-
-/// `value` inside the containers that the steps `below` it lead through.
-fn nest(below: &[Step], value: Node) -> Node {
-    below.iter().rev().fold(value, |inner, step| match step {
-        Step::Key(key) => Node::Map(vec![(Key::new(key.clone()), Entry::new(inner))]),
-        Step::Index(_) => Node::List(vec![Entry::new(inner)]),
+        scalar => render(scalar)?,
     })
 }
 
-fn append(parent: &mut Node, step: &Step, value: Node) -> Option<()> {
-    match (parent, step) {
-        (Node::Map(members), Step::Key(key)) => {
-            members.push((Key::new(key.clone()), Entry::new(value)));
-        }
-        (Node::List(elements), Step::Index(_)) => elements.push(Entry::new(value)),
-        _ => return None,
-    }
-    Some(())
+fn flow_entry(step: &Step, value: &Value) -> Option<String> {
+    let value = flow(value)?;
+    Some(match step {
+        Step::Key(key) => format!("{}: {value}", string(key)),
+        Step::Index(_) => value,
+    })
 }
 
-/// Removes the entry at `at`, moving its comments above the next sibling, else below the
-/// previous sibling, else below the parent.
-fn remove(root: &mut Entry, at: &[Step]) -> Option<()> {
-    let (last, parents) = at.split_last()?;
-    let Entry { node, comments } = locate(root, parents)?;
-    let (removed, position, mut siblings): (Entry, usize, Vec<&mut Entry>) = match (node, last) {
-        (Node::Map(members), Step::Key(key)) => {
-            let position = members.iter().position(|(name, _)| name.text == *key)?;
-            let removed = members.remove(position).1;
-            let siblings = members.iter_mut().map(|(_, member)| member).collect();
-            (removed, position, siblings)
+fn fills_lines(value: &Value) -> bool {
+    match value {
+        Value::Map(members) => !members.is_empty(),
+        Value::List(elements) => !elements.is_empty(),
+        Value::String(_)
+        | Value::Integer(_)
+        | Value::BigInteger(_)
+        | Value::Float(_)
+        | Value::Boolean(_)
+        | Value::Datetime(_)
+        | Value::Null => false,
+    }
+}
+
+/// How far a table and a list go in under their key.
+#[derive(Clone, Copy)]
+struct Indents {
+    map: usize,
+    list: usize,
+}
+
+impl Indents {
+    /// Those of the first table and the first list in block style under a key in the innermost
+    /// of `path` that has one.
+    fn along(path: &[&Entry], column: impl Fn(usize) -> usize) -> Self {
+        let mut found = (None, None);
+        let mut entries = path.to_vec();
+        while let Some(entry) = entries.pop() {
+            if let (Some(map), Some(list)) = found {
+                return Self { map, list };
+            }
+            if let Node::Map(members, Style::Block) = &entry.node {
+                for (_, member) in members {
+                    let first = member
+                        .node
+                        .entries()
+                        .first()
+                        .map(|first| column(first.start));
+                    let indent = first.and_then(|first| first.checked_sub(column(member.start)));
+                    match &member.node {
+                        Node::Map(_, Style::Block) => found.0 = found.0.or(indent),
+                        Node::List(_, Style::Block) => found.1 = found.1.or(indent),
+                        Node::Map(..) | Node::List(..) | Node::Block(_) | Node::Scalar(_) => {}
+                    }
+                }
+            }
+            entries.extend(entry.node.entries().into_iter().rev());
         }
-        (Node::List(elements), Step::Index(index)) if *index < elements.len() => {
-            let removed = elements.remove(*index);
-            (removed, *index, elements.iter_mut().collect())
+        Self {
+            map: found.0.unwrap_or(2),
+            list: found.1.unwrap_or(2),
         }
-        _ => return None,
-    };
-    let moved = removed.comments.into_lines();
-    if let Some(next) = siblings.get_mut(position) {
-        next.comments.above.splice(0..0, moved);
-    } else if let Some(previous) = siblings.last_mut() {
-        previous.comments.below.extend(moved);
+    }
+
+    /// The lines of a compound `value` in block style at the column `indent`.
+    fn block(self, value: &Value, indent: usize) -> Option<String> {
+        let line = |head: &str, value: &Value| {
+            let entry = self.entry(head, value, "", indent)?;
+            Some(format!("{}{entry}", " ".repeat(indent)))
+        };
+        match value {
+            Value::Map(members) => members
+                .iter()
+                .map(|(key, member)| line(&format!("{}:", string(key)), member))
+                .collect(),
+            Value::List(elements) => elements.iter().map(|element| line("-", element)).collect(),
+            _ => None,
+        }
+    }
+
+    /// The lines of an entry at the column `indent` from its `head`, a key with its colon or a
+    /// dash, on; `comment` ends its first line.
+    fn entry(self, head: &str, value: &Value, comment: &str, indent: usize) -> Option<String> {
+        if !fills_lines(value) {
+            return Some(format!("{head} {}{comment}\n", flow(value)?));
+        }
+        let inner = indent
+            + match value {
+                _ if head == "-" => 2,
+                Value::List(_) => self.list,
+                _ => self.map,
+            };
+        let lines = self.block(value, inner)?;
+        Some(if head == "-" && comment.is_empty() {
+            format!("- {}", &lines[inner..])
+        } else {
+            format!("{head}{comment}\n{lines}")
+        })
+    }
+}
+
+fn comment_line(text: &str) -> String {
+    if text.is_empty() {
+        "#".to_owned()
     } else {
-        comments.below.splice(0..0, moved);
+        format!("# {text}")
     }
-    Some(())
 }
 
-fn locate<'a>(root: &'a mut Entry, at: &[Step]) -> Option<&'a mut Entry> {
-    at.iter()
-        .try_fold(root, |entry, step| child(&mut entry.node, step))
+type Change = (Range<usize>, String);
+
+struct Page<'text> {
+    text: &'text str,
+    root: &'text Entry,
+    line_break: &'static str,
+    indents: Indents,
 }
 
-fn child<'a>(node: &'a mut Node, step: &Step) -> Option<&'a mut Entry> {
-    match (node, step) {
-        (Node::Map(members), Step::Key(key)) => members
-            .iter_mut()
+impl<'text> Page<'text> {
+    fn new(text: &'text str, root: &'text Entry, edit: &Edit) -> Self {
+        let line_start = |at: usize| text[..at].rfind('\n').map_or(0, |end| end + 1);
+        let path = held_path(root, edit.at());
+        Self {
+            text,
+            root,
+            line_break: if text.contains("\r\n") { "\r\n" } else { "\n" },
+            indents: Indents::along(&path, |at| at - line_start(at)),
+        }
+    }
+
+    /// The text with every range of `changes`, none overlapping another, replaced.
+    fn with(&self, mut changes: Vec<Change>) -> String {
+        changes.sort_by_key(|(range, _)| (range.start, range.end));
+        let mut text = self.text.to_owned();
+        for (range, new) in changes.into_iter().rev() {
+            text.replace_range(range, &new.replace('\n', self.line_break));
+        }
+        text
+    }
+
+    fn line_start(&self, at: usize) -> usize {
+        self.text[..at].rfind('\n').map_or(0, |end| end + 1)
+    }
+
+    fn next_line(&self, at: usize) -> usize {
+        let end = self.text[at..].find('\n');
+        end.map_or(self.text.len(), |end| at + end + 1)
+    }
+
+    fn rest_of_line(&self, at: usize) -> &'text str {
+        self.text[at..self.next_line(at)].trim_end()
+    }
+
+    fn column(&self, at: usize) -> usize {
+        at - self.line_start(at)
+    }
+
+    fn starts_line(&self, at: usize) -> bool {
+        self.text[self.line_start(at)..at].trim().is_empty()
+    }
+
+    fn before_space(&self, at: usize) -> usize {
+        self.text[..at].trim_end().len()
+    }
+
+    /// Where a line goes in above `entry` and the comment lines that stand on it.
+    fn above(&self, entry: &Entry) -> usize {
+        let mut top = self.line_start(entry.start);
+        for comment in entry.comments.above.iter().rev() {
+            if self.next_line(comment.span.end) != top {
+                break;
+            }
+            top = self.line_start(comment.span.start);
+        }
+        top
+    }
+
+    fn comma_after(&self, entry: &Entry, list: &Entry) -> Option<usize> {
+        let mut comment = false;
+        self.text[entry.span.end..list.span.end]
+            .char_indices()
+            .find(|(_, char)| {
+                match char {
+                    '\n' => comment = false,
+                    '#' => comment = true,
+                    _ => {}
+                }
+                !comment && !char.is_whitespace()
+            })
+            .filter(|(_, char)| *char == ',')
+            .map(|(offset, _)| entry.span.end + offset)
+    }
+
+    fn changes(&self, edit: &Edit) -> Option<Vec<Change>> {
+        let root = self.root;
+        match edit {
+            Edit::Replace { at, value } => {
+                let path = path(root, at)?;
+                self.replace(&path, value)
+            }
+            Edit::Create { at, value } => self.create(at, value),
+            Edit::Remove { at } => self.remove(&path(root, at)?),
+            Edit::Uncomment { at, slot, text } => {
+                Some(self.uncomment(&path(root, at)?, *slot, text))
+            }
+            Edit::Comment { at, slot, text } => Some(self.comment(&path(root, at)?, *slot, text)),
+            Edit::Carry { at, slot, text } => Some(
+                places(at, *slot)
+                    .filter_map(|(at, slot)| Some(self.comment(&path(root, at)?, slot, text)))
+                    .find(|changes| !changes.is_empty())
+                    .unwrap_or_default(),
+            ),
+        }
+    }
+
+    fn replace(&self, path: &[&Entry], value: &Value) -> Option<Vec<Change>> {
+        let (entry, around) = path.split_last()?;
+        let Some(parent) = around.last() else {
+            return self.replace_root(entry, value);
+        };
+        if parent.node.is_block_collection() {
+            return self.replace_line(entry, key_of(parent, entry), value);
+        }
+        let text = flow(value)?;
+        Some(vec![match entry.head {
+            None => (entry.span.clone(), format!(": {text}")),
+            Some(_) if entry.span.is_empty() => (entry.span.clone(), format!(" {text}")),
+            Some(_) => (entry.span.clone(), text),
+        }])
+    }
+
+    fn replace_root(&self, root: &Entry, value: &Value) -> Option<Vec<Change>> {
+        let comment = root.comments.trailing.first();
+        let comment = comment.map(|comment| &self.text[comment.span.clone()]);
+        let lines = match (fills_lines(value), comment) {
+            (true, Some(comment)) => format!("{comment}\n{}", self.indents.block(value, 0)?),
+            (true, None) => self.indents.block(value, 0)?,
+            (false, Some(comment)) => format!("{} {comment}\n", flow(value)?),
+            (false, None) => format!("{}\n", flow(value)?),
+        };
+        Some(vec![(root.start..self.next_line(root.span.end), lines)])
+    }
+
+    fn replace_line(&self, entry: &Entry, key: Option<&Key>, value: &Value) -> Option<Vec<Change>> {
+        let on_line = !matches!(entry.node, Node::Block(_)) && !entry.node.is_block_collection();
+        let explicit = key.is_some() && self.text[entry.start..].starts_with("? ");
+        if on_line && !explicit && !fills_lines(value) {
+            let space = if entry.span.is_empty() { " " } else { "" };
+            return Some(vec![(
+                entry.span.clone(),
+                format!("{space}{}", flow(value)?),
+            )]);
+        }
+        let indent = self.column(entry.start);
+        let head = match (entry.head, key) {
+            (Some(head), _) if !explicit => self.text[entry.start..head].to_owned(),
+            (_, Some(key)) => format!("{}:", key.written()),
+            (_, None) => "-".to_owned(),
+        };
+        let mut trailing = entry.comments.trailing.iter();
+        let comment = trailing.next().map_or("", |comment| {
+            let start = self.before_space(comment.span.start);
+            &self.text[start..comment.span.end]
+        });
+        let mut lines = String::new();
+        for comment in trailing {
+            lines.push_str(&self.text[comment.span.clone()]);
+            lines.push('\n');
+            lines.push_str(&" ".repeat(indent));
+        }
+        lines.push_str(&self.indents.entry(&head, value, comment, indent)?);
+        Some(vec![(entry.start..self.next_line(entry.span.end), lines)])
+    }
+
+    fn create(&self, at: &[Step], value: &Value) -> Option<Vec<Change>> {
+        let mut path = vec![self.root];
+        for (depth, step) in at.iter().enumerate() {
+            let parent = *path.last()?;
+            let last = depth + 1 == at.len();
+            match child(parent, step) {
+                Some((_, next)) if !last => path.push(next),
+                Some(_) if matches!(step, Step::Key(_)) => return None,
+                Some(_) | None => {
+                    return self.insert(&path, step, &nest(&at[depth + 1..], value));
+                }
+            }
+        }
+        None
+    }
+
+    fn insert(&self, path: &[&Entry], step: &Step, value: &Value) -> Option<Vec<Change>> {
+        let parent = *path.last()?;
+        let entries = parent.node.entries();
+        let index = match (&parent.node, step) {
+            (Node::Map(..), Step::Key(_)) => entries.len(),
+            (Node::List(..), Step::Index(index)) => (*index).min(entries.len()),
+            _ => return None,
+        };
+        let block_style = parent.node.is_block_collection();
+        let Some(first) = entries.first() else {
+            let filled = nest(std::slice::from_ref(step), value);
+            return if block_style {
+                Some(vec![
+                    self.at_end(self.text.len(), self.indents.block(&filled, 0)?),
+                ])
+            } else if parent.comments.below.is_empty() {
+                self.replace(path, &filled)
+            } else {
+                let bracket = parent.span.end - 1;
+                Some(vec![(bracket..bracket, flow_entry(step, value)?)])
+            };
+        };
+        if !block_style {
+            return self.insert_in_flow(parent, &entries, index, step, value);
+        }
+        let indent = self.column(first.start);
+        let head = match step {
+            Step::Key(key) => format!("{}:", string(key)),
+            Step::Index(_) => "-".to_owned(),
+        };
+        let lines = self.indents.entry(&head, value, "", indent)?;
+        let pad = " ".repeat(indent);
+        Some(vec![match (index, entries.get(index)) {
+            (0, Some(next)) if !self.starts_line(next.start) => {
+                (next.start..next.start, format!("{lines}{pad}"))
+            }
+            (0, Some(next)) => {
+                let above = self.above(next);
+                (above..above, format!("{pad}{lines}"))
+            }
+            _ => {
+                let end = self.next_line(entries[index - 1].span.end);
+                self.at_end(end, format!("{pad}{lines}"))
+            }
+        }])
+    }
+
+    /// `lines` put in at `at`, the start of a line or the end of a last line without a break.
+    fn at_end(&self, at: usize, lines: String) -> Change {
+        let ended = self.text[..at].is_empty() || self.text[..at].ends_with('\n');
+        (at..at, if ended { lines } else { format!("\n{lines}") })
+    }
+
+    fn insert_in_flow(
+        &self,
+        parent: &Entry,
+        entries: &[&Entry],
+        index: usize,
+        step: &Step,
+        value: &Value,
+    ) -> Option<Vec<Change>> {
+        let new = flow_entry(step, value)?;
+        if parent.node.style() == Some(Style::Pair) {
+            let Range { start, end } = parent.span;
+            return Some(vec![
+                (start..start, "{".to_owned()),
+                (end..end, format!(", {new}}}")),
+            ]);
+        }
+        if let Some(next) = entries.get(index) {
+            return Some(vec![if self.starts_line(next.start) {
+                let above = self.above(next);
+                let pad = " ".repeat(self.column(next.start));
+                (above..above, format!("{pad}{new},\n"))
+            } else {
+                (next.start..next.start, format!("{new}, "))
+            }]);
+        }
+        let last = entries.last()?;
+        let comma = self.comma_after(last, parent);
+        let after = comma.map_or(last.span.end, |comma| comma + 1);
+        let rest = self.rest_of_line(after).trim_start();
+        if !self.starts_line(last.start) || !(rest.is_empty() || rest.starts_with('#')) {
+            let end = last.span.end;
+            return Some(vec![(end..end, format!(", {new}"))]);
+        }
+        let below = self.next_line(after);
+        let pad = " ".repeat(self.column(last.start));
+        let mut changes = Vec::new();
+        if comma.is_none() {
+            changes.push((after..after, ",".to_owned()));
+        }
+        let closing = if comma.is_some() { "," } else { "" };
+        changes.push((below..below, format!("{pad}{new}{closing}\n")));
+        Some(changes)
+    }
+
+    fn remove(&self, path: &[&Entry]) -> Option<Vec<Change>> {
+        let [around @ .., parent, entry] = path else {
+            return None;
+        };
+        let entries = parent.node.entries();
+        let index = entries.iter().position(|it| std::ptr::eq(*it, *entry))?;
+        let empty = match parent.node {
+            Node::Map(..) => "{}",
+            Node::List(..) => "[]",
+            Node::Block(_) | Node::Scalar(_) => return None,
+        };
+        let block = parent.node.is_block_collection();
+        if entries.len() > 1 {
+            return Some(if block {
+                self.cut_line(entry, entries.get(index + 1).copied())
+            } else {
+                self.cut_in_flow(parent, &entries, index)
+            });
+        }
+        if !block {
+            if entry.comments.is_empty() && parent.comments.below.is_empty() {
+                return Some(vec![(parent.span.clone(), empty.to_owned())]);
+            }
+            let end = self
+                .comma_after(entry, parent)
+                .map_or(entry.span.end, |comma| comma + 1);
+            return Some(vec![self.cut(entry.start, end)]);
+        }
+        if !self.starts_line(entry.start) {
+            let (end, after) = match entry.comments.trailing.first() {
+                Some(comment) => (comment.span.start, " "),
+                None => (self.next_line(entry.span.end), "\n"),
+            };
+            let mut changes = self.cut_lines_below(entry);
+            changes.push((entry.start..end, format!("{empty}{after}")));
+            return Some(changes);
+        }
+        let mut changes = self.cut_line(entry, None);
+        changes.push(if around.is_empty() {
+            let start = self.line_start(entry.start);
+            (start..start, format!("{empty}\n"))
+        } else {
+            let head = parent.head?;
+            (head..head, format!(" {empty}"))
+        });
+        Some(changes)
+    }
+
+    /// Takes out the text from `start` to `end`, and its line when that leaves none.
+    fn cut(&self, start: usize, end: usize) -> Change {
+        if self.starts_line(start) && self.rest_of_line(end).trim().is_empty() {
+            (self.line_start(start)..self.next_line(end), String::new())
+        } else {
+            let rest = &self.text[end..];
+            let space = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+            (start..end + space, String::new())
+        }
+    }
+
+    /// The lines of `entry` below the one its trailing comment ends.
+    fn cut_lines_below(&self, entry: &Entry) -> Vec<Change> {
+        let comment = entry.comments.trailing.first();
+        comment
+            .map(|comment| {
+                let below = self.next_line(comment.span.end);
+                (
+                    below..self.next_line(entry.span.end).max(below),
+                    String::new(),
+                )
+            })
+            .into_iter()
+            .collect()
+    }
+
+    /// Takes out the lines of `entry` and leaves the comment ending its first one on a line of
+    /// its own.
+    fn cut_line(&self, entry: &Entry, next: Option<&Entry>) -> Vec<Change> {
+        let comment = entry.comments.trailing.first();
+        let mut changes = self.cut_lines_below(entry);
+        if self.starts_line(entry.start) {
+            let start = self.line_start(entry.start);
+            changes.push(match comment {
+                Some(comment) => (entry.start..comment.span.start, String::new()),
+                None => (start..self.next_line(entry.span.end), String::new()),
+            });
+            return changes;
+        }
+        let pad = " ".repeat(self.column(entry.start));
+        let dash = self.before_space(entry.start);
+        changes.push(match (comment, next) {
+            (Some(comment), _) => (dash..comment.span.start, format!("\n{pad}")),
+            (None, Some(next)) if next.comments.above.is_empty() => {
+                (entry.start..next.start, String::new())
+            }
+            (None, _) => (dash..self.next_line(entry.span.end), "\n".to_owned()),
+        });
+        changes
+    }
+
+    fn cut_in_flow(&self, parent: &Entry, entries: &[&Entry], index: usize) -> Vec<Change> {
+        let entry = entries[index];
+        let comma = self.comma_after(entry, parent);
+        if let Some(next) = entries.get(index + 1) {
+            let between = &self.text[entry.span.end..next.start];
+            let end = comma.map_or(entry.span.end, |comma| comma + 1);
+            return vec![if between.contains('\n') {
+                self.cut(entry.start, end)
+            } else {
+                (entry.start..next.start, String::new())
+            }];
+        }
+        let previous = entries[index - 1];
+        let mut changes = Vec::new();
+        match (comma, self.comma_after(previous, parent)) {
+            (Some(comma), _) => changes.push(self.cut(entry.start, comma + 1)),
+            (None, Some(comma)) if !self.text[comma..entry.start].contains('\n') => {
+                changes.push((comma..entry.span.end, String::new()));
+            }
+            (None, Some(comma)) => {
+                changes.push((comma..comma + 1, String::new()));
+                changes.push(self.cut(entry.start, entry.span.end));
+            }
+            (None, None) => changes.push(self.cut(entry.start, entry.span.end)),
+        }
+        changes
+    }
+
+    fn uncomment(&self, path: &[&Entry], slot: Slot, text: &str) -> Vec<Change> {
+        let Some((entry, around)) = path.split_last() else {
+            return Vec::new();
+        };
+        let held = match slot {
+            Slot::Above => &entry.comments.above,
+            Slot::Trailing => &entry.comments.trailing,
+        };
+        let Some(comment) = held.iter().find(|comment| comment.text == text) else {
+            return Vec::new();
+        };
+        let (range, below) = match slot {
+            Slot::Above => (
+                self.line_start(comment.span.start)..self.next_line(comment.span.end),
+                around.last().copied().zip(Some(*entry)),
+            ),
+            Slot::Trailing => (
+                self.before_space(comment.span.start)..comment.span.end,
+                Some(*entry).zip(entry.node.entries().first().copied()),
+            ),
+        };
+        if let Some((element, first)) = below
+            && element.node.is_block_collection()
+            && let Some(head) = element.head
+            && self.text[..head].ends_with('-')
+            && head <= range.start
+            && range.end <= first.start
+            && self.text[head..range.start].trim().is_empty()
+            && self.text[range.end..first.start].trim().is_empty()
+        {
+            return vec![(head..first.start, " ".to_owned())];
+        }
+        vec![(range, String::new())]
+    }
+
+    fn comment(&self, path: &[&Entry], slot: Slot, text: &str) -> Vec<Change> {
+        let Some((entry, around)) = path.split_last() else {
+            return Vec::new();
+        };
+        let in_block = around
+            .last()
+            .is_none_or(|parent| parent.node.is_block_collection());
+        let comment = comment_line(text);
+        match slot {
+            Slot::Above => {
+                let pad = " ".repeat(self.column(entry.start));
+                if self.starts_line(entry.start) {
+                    let line = self.line_start(entry.start);
+                    vec![(line..line, format!("{pad}{comment}\n"))]
+                } else if in_block {
+                    let dash = self.before_space(entry.start);
+                    vec![(dash..entry.start, format!("\n{pad}{comment}\n{pad}"))]
+                } else {
+                    Vec::new()
+                }
+            }
+            Slot::Trailing if !entry.comments.trailing.is_empty() => Vec::new(),
+            Slot::Trailing => self.trail(entry, around.last().copied(), &comment),
+        }
+    }
+
+    fn trail(&self, entry: &Entry, parent: Option<&Entry>, comment: &str) -> Vec<Change> {
+        let first = entry.node.entries().first().copied();
+        if entry.node.is_block_collection()
+            && let Some(first) = first
+        {
+            return match entry.head {
+                Some(head) if self.starts_line(first.start) => {
+                    vec![(head..head, format!(" {comment}"))]
+                }
+                Some(head) => {
+                    let pad = " ".repeat(self.column(first.start));
+                    vec![(head..first.start, format!(" {comment}\n{pad}"))]
+                }
+                None => Vec::new(),
+            };
+        }
+        let end = if matches!(entry.node, Node::Block(_)) {
+            entry.span.start + self.rest_of_line(entry.span.start).len()
+        } else {
+            let in_flow = parent.filter(|parent| !parent.node.is_block_collection());
+            in_flow
+                .and_then(|parent| self.comma_after(entry, parent))
+                .map_or(entry.span.end, |comma| comma + 1)
+        };
+        if self.rest_of_line(end).trim().is_empty() {
+            vec![(end..end, format!(" {comment}"))]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// `value` inside the containers that the steps `below` it lead through.
+fn nest(below: &[Step], value: &Value) -> Value {
+    below
+        .iter()
+        .rev()
+        .fold(value.clone(), |inner, step| match step {
+            Step::Key(key) => Value::Map(BTreeMap::from([(key.clone(), inner)])),
+            Step::Index(_) => Value::List(vec![inner]),
+        })
+}
+
+fn child<'a>(entry: &'a Entry, step: &Step) -> Option<(Option<&'a Key>, &'a Entry)> {
+    match (&entry.node, step) {
+        (Node::Map(members, _), Step::Key(key)) => members
+            .iter()
             .find(|(name, _)| name.text == *key)
-            .map(|(_, member)| member),
-        (Node::List(elements), Step::Index(index)) => elements.get_mut(*index),
+            .map(|(name, member)| (Some(name), member)),
+        (Node::List(elements, _), Step::Index(index)) => {
+            elements.get(*index).map(|element| (None, element))
+        }
         _ => None,
+    }
+}
+
+/// The entries from `root` towards the one at `at`, as far as the document holds them.
+fn held_path<'a>(root: &'a Entry, at: &[Step]) -> Vec<&'a Entry> {
+    let below = at.iter().scan(root, |entry, step| {
+        *entry = child(entry, step)?.1;
+        Some(*entry)
+    });
+    std::iter::once(root).chain(below).collect()
+}
+
+fn path<'a>(root: &'a Entry, at: &[Step]) -> Option<Vec<&'a Entry>> {
+    Some(held_path(root, at)).filter(|path| path.len() == at.len() + 1)
+}
+
+fn key_of<'a>(parent: &'a Entry, entry: &Entry) -> Option<&'a Key> {
+    match &parent.node {
+        Node::Map(members, _) => members
+            .iter()
+            .find(|(_, member)| std::ptr::eq(member, entry))
+            .map(|(key, _)| key),
+        Node::List(..) | Node::Block(_) | Node::Scalar(_) => None,
     }
 }
 
@@ -1487,7 +1904,7 @@ hollow:
                     value: text("flat"),
                 }],
             ),
-            "l: flat\n# pin a\nz: 1\n",
+            "# pin a\nl: flat\nz: 1\n",
         );
     }
 
@@ -1498,27 +1915,27 @@ hollow:
             b"steps:\n  # check out\n  - uses: a@1 # v1\n    with:\n      depth: 1\n  - run: x\n  # stray\nl:\n  - b #pin\n",
         )
         .unwrap();
-        let notes = |above: &[&str], trailing: Option<&str>, loose| Notes {
+        let notes = |above: &[&str], trailing: Option<&str>, loose: &[&str]| Notes {
             above: above.iter().map(|line| (*line).to_owned()).collect(),
             trailing: trailing.map(str::to_owned),
-            loose,
+            loose: loose.iter().map(|line| (*line).to_owned()).collect(),
         };
         assert_eq!(
             document.notes,
             BTreeMap::from([
-                (element(&["steps"], 0), notes(&["check out"], None, 0)),
+                (element(&["steps"], 0), notes(&["check out"], None, &[])),
                 (
                     [element(&["steps"], 0), at(&["uses"])].concat(),
-                    notes(&[], Some("v1"), 0)
+                    notes(&[], Some("v1"), &[])
                 ),
-                (at(&["l"]), notes(&["stray"], None, 0)),
-                (element(&["l"], 0), notes(&[], Some("pin"), 0)),
+                (at(&["l"]), notes(&["stray"], None, &[])),
+                (element(&["l"], 0), notes(&[], Some("pin"), &[])),
             ])
         );
         let leading = format::parse(Format::Yaml, b"# the name\nname: x\n").unwrap();
         assert_eq!(
             leading.notes,
-            BTreeMap::from([(at(&["name"]), notes(&["the name"], None, 0))]),
+            BTreeMap::from([(at(&["name"]), notes(&["the name"], None, &[]))]),
             "a comment above the first key is the key's"
         );
     }
@@ -1589,15 +2006,15 @@ hollow:
             ("on: yes\nn: 1_000\n", "on: yes\nn: 1_000\nzz: new\n"),
             (
                 "l: [\"a\", 'b', 0x1F]\n",
-                "l:\n  - \"a\"\n  - 'b'\n  - 0x1F\nzz: new\n",
+                "l: [\"a\", 'b', 0x1F]\nzz: new\n",
             ),
-            ("s: \"one\n  two\"\n", "s: \"one two\"\nzz: new\n"),
+            ("s: \"one\n  two\"\n", "s: \"one\n  two\"\nzz: new\n"),
             (
                 "steps:\n- run: | # build\n    make\n      all\n\n    done\n- run: >-\n    a\n    b\n",
-                "steps:\n  - run: | # build\n      make\n        all\n\n      done\n  - run: >-\n      a\n      b\nzz: new\n",
+                "steps:\n- run: | # build\n    make\n      all\n\n    done\n- run: >-\n    a\n    b\nzz: new\n",
             ),
             ("k: |+\n  x\n\nl: 1\n", "k: |+\n  x\n\nl: 1\nzz: new\n"),
-            ("k: |2\n    x\n", "k: \"  x\\n\"\nzz: new\n"),
+            ("k: |2\n    x\n", "k: |2\n    x\nzz: new\n"),
         ] {
             let written = edited(source, &created);
             assert_eq!(written, expected, "{source:?}");
@@ -1621,5 +2038,188 @@ hollow:
             ),
             "m:\n  a: 'x'\n  b: |\n    text\n  c: new\n",
         );
+    }
+
+    fn create(at: Vec<Step>, value: Value) -> Edit {
+        Edit::Create { at, value }
+    }
+
+    fn replace(at: Vec<Step>, value: Value) -> Edit {
+        Edit::Replace { at, value }
+    }
+
+    fn remove(at: Vec<Step>) -> Edit {
+        Edit::Remove { at }
+    }
+
+    #[test]
+    fn edit_leaves_every_line_it_does_not_name() {
+        let source = r#"---
+# the gate
+name:   "CI"
+
+on:
+  push: { branches: [ main, "release/**" ] }   # both
+  pull_request:
+
+jobs:
+    gate:
+        runs-on: 'ubuntu-latest'
+
+        strategy:
+            matrix:
+                os: [linux,
+                     macos]   # no windows
+        steps:
+        - uses: actions/checkout@aaa   #v4
+
+        # the checks
+        - run: |
+            cargo test
+
+            cargo clippy
+"#;
+        let steps = |index, key: &str| {
+            [
+                element(&["jobs", "gate", "steps"], index),
+                vec![Step::Key(key.to_owned())],
+            ]
+            .concat()
+        };
+        let written = edited(
+            source,
+            &[
+                replace(steps(0, "uses"), text("actions/checkout@bbb")),
+                create(element(&["on", "push", "branches"], 2), text("next")),
+                create(
+                    at(&["jobs", "gate", "permissions", "contents"]),
+                    text("read"),
+                ),
+                create(
+                    at(&["jobs", "docs", "needs"]),
+                    Value::List(vec![text("gate")]),
+                ),
+            ],
+        );
+        assert_eq!(
+            written,
+            source
+                .replace("@aaa", "@bbb")
+                .replace(r#""release/**" ]"#, r#""release/**", next ]"#)
+                + "        permissions:
+            contents: read
+    docs:
+        needs:
+        - gate
+"
+        );
+        assert_eq!(
+            edited(&source.replace('\n', "\r\n"), &[remove(at(&["name"]))]),
+            source.replace("name:   \"CI\"\n", "").replace('\n', "\r\n"),
+        );
+    }
+
+    #[test]
+    fn edit_takes_every_form_yaml_writes_an_entry_in() {
+        let one = || Value::Integer(1);
+        let inner = |key: &str| [element(&["a"], 0), at(&[key])].concat();
+        let comment = |at, slot| Edit::Comment {
+            at,
+            slot,
+            text: "c".to_owned(),
+        };
+        for (source, edits, written) in [
+            (
+                "? a\n: b # x\nc: 1\n",
+                vec![replace(at(&["a"]), one())],
+                "a: 1 # x\nc: 1\n",
+            ),
+            (
+                "? a\n: b # x\nc: 1\n",
+                vec![remove(at(&["a"]))],
+                "# x\nc: 1\n",
+            ),
+            ("? a\n", vec![replace(at(&["a"]), one())], "a: 1\n"),
+            (
+                "a:\nb:   # x\nc:\n",
+                vec![
+                    replace(at(&["b"]), one()),
+                    replace(at(&["c"]), Value::List(vec![one()])),
+                    remove(at(&["a"])),
+                ],
+                "b: 1   # x\nc:\n  - 1\n",
+            ),
+            (
+                "a: {b, c: }\n",
+                vec![
+                    replace(at(&["a", "b"]), one()),
+                    replace(at(&["a", "c"]), one()),
+                ],
+                "a: {b: 1, c: 1 }\n",
+            ),
+            (
+                "a: [b: 1, c]\n",
+                vec![create(inner("d"), one())],
+                "a: [{b: 1, d: 1}, c]\n",
+            ),
+            (
+                "a: [ # x\n  ]\n",
+                vec![create(element(&["a"], 0), one())],
+                "a: [ # x\n  1]\n",
+            ),
+            ("{}\n", vec![create(at(&["b"]), one())], "b: 1\n"),
+            (
+                "a: 1\n...\n",
+                vec![create(at(&["b"]), one())],
+                "a: 1\nb: 1\n...\n",
+            ),
+            (
+                "a: |\n  x",
+                vec![create(at(&["b"]), one())],
+                "a: |\n  x\nb: 1\n",
+            ),
+            (
+                "a: |\n  x\n\n\nb: >- # y\n  t\n",
+                vec![replace(at(&["a"]), one()), replace(at(&["b"]), one())],
+                "a: 1\n\n\nb: 1 # y\n",
+            ),
+            (
+                "a: \"x\n  y\" # z\n",
+                vec![replace(at(&["a"]), Value::List(vec![one()]))],
+                "a: # z\n  - 1\n",
+            ),
+            (
+                "a:\n  - b: 1\n    c: 2\n",
+                vec![comment(inner("b"), Slot::Above)],
+                "a:\n  -\n    # c\n    b: 1\n    c: 2\n",
+            ),
+            (
+                "a:\n  - b: 1\n    c: 2\n",
+                vec![comment(element(&["a"], 0), Slot::Trailing)],
+                "a:\n  - # c\n    b: 1\n    c: 2\n",
+            ),
+            (
+                "a:\n  - b: 1\n    c: 2\n",
+                vec![remove(inner("b"))],
+                "a:\n  - c: 2\n",
+            ),
+            (
+                "a:\n  - b: 1 # x\n    c: 2\n",
+                vec![remove(inner("b"))],
+                "a:\n  -\n    # x\n    c: 2\n",
+            ),
+            (
+                "a:\n  - b: 1 # x\n",
+                vec![remove(inner("b"))],
+                "a:\n  - {} # x\n",
+            ),
+            (
+                "a: # h\n  # y\n  b: 1 # x\nz: 1\n",
+                vec![remove(at(&["a", "b"]))],
+                "a: {} # h\n  # y\n  # x\nz: 1\n",
+            ),
+        ] {
+            assert_eq!(edited(source, &edits), written, "{source}");
+        }
     }
 }
