@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::comment::{Comment, Slot, Within};
 use crate::error::PlanError;
 use crate::format::{self, Document, Edit, Format, Notes, Step};
-use crate::ledger::{Ledger, Loss, Lost, names};
+use crate::ledger::{Ledger, Loss, Lost, copied, names};
 use crate::locate::{
     Located, empty, identified, in_list, insert, locate, positions, value_at, within,
 };
@@ -671,8 +671,11 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn place(&self, unit: &'a Unit, located: &Located<'a>) -> Place<'a> {
+    fn place(&self, unit: &'a Unit, declared: &'a Declared, located: &Located<'a>) -> Place<'a> {
         let (at, held) = match located {
+            Located::Duplicated if self.repeated(&unit.key) => {
+                return Place::Foreign(&declared.value);
+            }
             _ if matches!(unit.current, Current::Duplicated) => {
                 return Place::Blocked(Cause::Duplicate);
             }
@@ -694,6 +697,15 @@ impl<'a> Planner<'a> {
                 (_, None) => Place::Free,
             },
         }
+    }
+
+    /// Whether one list holds the set element at `key` several times, equal every time.
+    fn repeated(&self, key: &UnitKey) -> bool {
+        let Some((Segment::Element(_), list)) = key.segments().split_last() else {
+            return false;
+        };
+        let list = locate(&self.document.value, list, self.format);
+        list.at().is_some_and(|at| !copied(self.document, at))
     }
 
     /// The lost values that writing the unit at `key` at or below `at` brings back: those the
@@ -732,7 +744,7 @@ impl<'a> Planner<'a> {
         let decision = Decide {
             key: &unit.key,
             declared,
-            place: self.place(unit, &located),
+            place: self.place(unit, declared, &located),
             entry: self.ledger.entry(&unit.key),
             commented,
             force: self.force,

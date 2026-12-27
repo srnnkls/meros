@@ -26,7 +26,7 @@ meros handles TOML, JSON with comments (JSONC) and YAML. It runs on Unix only.
 
 A unit is mine only while its value is exactly what the tool last wrote. Values compare by a versioned canonical hash of the parsed value, not by text: SHA-256 over RFC 8785 JSON of a typed projection. JSON `1.0` and `1` are equal; TOML and YAML integers and floats differ, and so do TOML datetimes of different kinds. A value that has no projection (NaN, infinities, integers beyond ±2^53) makes that one unit unhashable.
 
-An absent recorded unit is not mine, so a value another writer deleted is never silently re-added. An unrecorded unit is not mine, even when it equals the declared value, so a value the user set is never adopted and never removed on release. When several elements or members share one identity, none of them is mine, and meros never removes one copy of several.
+An absent recorded unit is not mine, so a value another writer deleted is never silently re-added. An unrecorded unit is not mine, even when it equals the declared value, so a value the user set is never adopted and never removed on release. When several elements or members share one identity, none of them is mine, and meros never removes one copy of several. A set element the list holds several times is there already: a declaration of it writes nothing.
 
 Comments follow the same rule. A declared comment the file already holds is the tool's only if the record has it or the tool wrote it into a slot that was empty, and the tool writes no comment into a slot holding one it does not own. Only an `Owned` unit that is mine, or one the plan creates, removes or forces, has its comments planned; a `CreateOnly` unit keeps its comment records while it stays declared and drops them when released, leaving the comments in the file.
 
@@ -78,7 +78,7 @@ Planning gives every unit one outcome:
 
 A conflict over a recorded value someone edited or deleted is reported under the key of its record entry. When the identity changed, that key can lie around the declared unit or inside it; a unit held back this way has no outcome of its own.
 
-Conflict causes split in two. Value conflicts are a foreign edit (the unit holds a value that is not mine and differs from the declared one), a foreign deletion (another writer deleted a recorded value the declaration has again), and an inner comment (an owned compound value to replace or remove holds a comment; in YAML only to remove, and in TOML to remove or to replace with a value of another kind). Structural conflicts are a duplicated identity, a parent holding a non-table value where a table is needed, a container of the wrong kind, and an unhashable current value.
+Conflict causes split in two. Value conflicts are a foreign edit (the unit holds a value that is not mine and differs from the declared one), a foreign deletion (another writer deleted a recorded value the declaration has again), and an inner comment (an owned compound value to replace or remove holds a comment; in YAML only to remove, and in TOML to remove or to replace with a value of another kind). Structural conflicts are keyed elements or members that share one identity, a parent holding a non-table value where a table is needed, a container of the wrong kind, and an unhashable current value.
 
 `Force::On` is a planning input that turns value conflicts into writes reported as `Forced(cause)`. Structural conflicts stay conflicts under force.
 
