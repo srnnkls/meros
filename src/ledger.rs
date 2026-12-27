@@ -164,7 +164,7 @@ fn stands(document: &Document, at: &[Step], value: &Value, entry: &Entry, format
 }
 
 /// Whether a key on the way to `at` is written twice.
-fn copied(document: &Document, at: &[Step]) -> bool {
+pub(crate) fn copied(document: &Document, at: &[Step]) -> bool {
     (1..=at.len()).any(|depth| document.duplicated.contains(&at[..depth]))
 }
 

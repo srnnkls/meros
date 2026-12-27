@@ -32,7 +32,7 @@ Inputs per file: the document, the declared units (path → desired value, polic
 
 1. Declared units come from the current schema; a record entry finds its value by its own key, whatever the schema says by now (`docs/identity-change-study.md`).
 2. A unit is mine iff the record has an entry for it and the current value hashes to it. Absent recorded units and unrecorded units are not mine.
-3. A duplicated identity makes every unit with that identity not mine; meros never removes one copy of several.
+3. A duplicated identity makes every unit with that identity not mine; meros never removes one copy of several. Copies of a set element are equal, so a declaration of it is met; copies of a keyed element conflict.
 4. Declared, `enforce`: equal to desired → nothing written, an equal value someone else set stays unrecorded; mine → replace; unrecorded and absent → create; otherwise conflict.
 5. Declared, `create-only`: write only when absent and unrecorded, and record it; never conflict, never remove.
 6. Undeclared: mine → removed; recorded but not mine → entry dropped, file untouched, reported released.

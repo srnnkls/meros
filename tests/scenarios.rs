@@ -2834,22 +2834,22 @@ fn ac73_force_within_one_file_leaves_the_same_path_in_another_file_conflicted() 
 #[test]
 fn ac74_force_within_a_prefix_leaves_a_duplicate_inside_it_conflicted() {
     let file = scratch("ac74").join("a.toml");
-    fs::write(&file, "tools = [\"a\", \"a\"]\n").unwrap();
+    fs::write(&file, "tools = [{ id = \"a\" }, { id = \"a\" }]\n").unwrap();
 
     let plan = planned(
         vec![target(
             &file,
             Format::Toml,
-            schema([("tools", Identity::Set)]),
-            enforce([("tools", list([text("a")]))]),
+            schema([("tools", Identity::Keyed("id".to_owned()))]),
+            enforce([("tools", list([map([("id", text("a"))])]))]),
             Record::default(),
         )],
         &within([(&file, &["tools"])]),
     );
     assert_eq!(
-        outcomes(&plan).get(&key("tools[=\"a\"]")),
+        outcomes(&plan).get(&key("tools[id=\"a\"]")),
         Some(&Outcome::Conflict(Conflict {
-            unit: key("tools[=\"a\"]"),
+            unit: key("tools[id=\"a\"]"),
             cause: Cause::Duplicate,
         }))
     );
@@ -2936,11 +2936,16 @@ fn ac77_force_select_forces_the_value_conflicts_its_predicate_accepts() {
 #[test]
 fn ac78_force_select_never_sees_a_structural_conflict() {
     let file = scratch("ac78").join("a.toml");
-    fs::write(&file, "tools = []\nports = [1, 1]\n").unwrap();
-    let schema = || schema([("tools", Identity::Set), ("ports", Identity::Set)]);
+    fs::write(&file, "tools = []\nports = [{ port = 1 }, { port = 1 }]\n").unwrap();
+    let schema = || {
+        schema([
+            ("tools", Identity::Set),
+            ("ports", Identity::Keyed("port".to_owned())),
+        ])
+    };
     let declaration = enforce([
         ("tools", list([text("a")])),
-        ("ports", list([Value::Integer(1)])),
+        ("ports", list([map([("port", Value::Integer(1))])])),
     ]);
     let deleted = record(&json!({ "tools[=\"a\"]": { "owned": hash("\"a\"") } }));
     let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2962,9 +2967,9 @@ fn ac78_force_select_never_sees_a_structural_conflict() {
         Some(&Outcome::Forced(ValueCause::ForeignDeletion))
     );
     assert_eq!(
-        outcomes.get(&key("ports[=1]")),
+        outcomes.get(&key("ports[port=1]")),
         Some(&Outcome::Conflict(Conflict {
-            unit: key("ports[=1]"),
+            unit: key("ports[port=1]"),
             cause: Cause::Duplicate,
         }))
     );
@@ -2975,5 +2980,67 @@ fn ac78_force_select_never_sees_a_structural_conflict() {
             key("tools[=\"a\"]"),
             ValueCause::ForeignDeletion
         )]
+    );
+}
+
+fn named_outcomes(outcomes: &BTreeMap<UnitKey, Outcome>) -> Vec<(&str, &Outcome)> {
+    outcomes
+        .iter()
+        .map(|(key, outcome)| (key.as_str(), outcome))
+        .collect()
+}
+
+#[test]
+fn ac86_a_set_element_the_file_holds_several_times_is_there_already() {
+    let file = scratch("ac86").join("a.toml");
+    let declared = |tools: Value, record: Record| {
+        target(
+            &file,
+            Format::Toml,
+            schema([("tools", Identity::Set)]),
+            enforce([("tools", tools)]),
+            record,
+        )
+    };
+    let created = applied(declared(list([text("a")]), Record::default()));
+    fs::write(&file, "tools = [\"a\", \"a\"]\n").unwrap();
+
+    let grown = applied(declared(list([text("a"), text("b")]), created.record));
+    assert_eq!(
+        named_outcomes(&grown.outcomes),
+        [
+            (r#"tools[="a"]"#, &Outcome::Unchanged),
+            (r#"tools[="b"]"#, &Outcome::Created),
+        ]
+    );
+    let entries: Vec<&str> = grown.record.entries.keys().map(UnitKey::as_str).collect();
+    assert_eq!(entries, [r#"tools[="b"]"#]);
+
+    applied(declared(list([]), grown.record));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "tools = [\"a\", \"a\"]\n"
+    );
+}
+
+#[test]
+fn ac87_a_set_element_in_a_list_written_twice_still_conflicts() {
+    let file = scratch("ac87").join("a.json");
+    fs::write(&file, r#"{"tools": ["a", "a"], "tools": ["a", "a"]}"#).unwrap();
+    let plan = planned(
+        vec![target(
+            &file,
+            Format::Json,
+            schema([("tools", Identity::Set)]),
+            enforce([("tools", list([text("a")]))]),
+            Record::default(),
+        )],
+        &Force::Off,
+    );
+    assert_eq!(
+        plan.conflicts()
+            .map(|conflict| conflict.cause)
+            .collect::<Vec<_>>(),
+        [Cause::Duplicate]
     );
 }
