@@ -70,7 +70,7 @@ pub fn adopt(
             }
             record
                 .entries
-                .retain(|other, _| !other.segments().starts_with(key.segments()));
+                .retain(|other, _| unit.identity || !other.segments().starts_with(key.segments()));
             record.entries.insert(key, entry);
         }
     }

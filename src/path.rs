@@ -28,6 +28,16 @@ pub enum Segment {
     Element(String),
 }
 
+impl Segment {
+    /// The identity field of the element the segment selects.
+    pub(crate) fn field(&self) -> Option<&str> {
+        match self {
+            Self::Select { field, .. } => Some(field),
+            Self::Key(_) | Self::Any | Self::Element(_) => None,
+        }
+    }
+}
+
 /// A selector's literal: a TOML string, integer or boolean.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

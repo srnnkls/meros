@@ -6,13 +6,13 @@ use std::sync::Arc;
 use crate::comment::{Comment, Slot, Within};
 use crate::error::PlanError;
 use crate::format::{self, Document, Edit, Format, Notes, Step};
-use crate::ledger::{Ledger, Loss, Lost, copied, names};
+use crate::ledger::{Ledger, Loss, Lost, by_parts, copied, names};
 use crate::locate::{
     Located, empty, identified, in_list, insert, locate, positions, value_at, within,
 };
 use crate::path::{Path, Segment};
 use crate::record::{Entry, Record, Scheme};
-use crate::unit::{Current, Declared, Policy, Unit, UnitKey, derive};
+use crate::unit::{Current, Declared, Policy, Unit, UnitKey, beside, derive};
 use crate::value::{Value, canonical_hash, canonical_json};
 use crate::{FileState, Snapshot, TargetSnapshot};
 
@@ -232,8 +232,9 @@ fn plan_target(read: &TargetSnapshot, force: &Force) -> Result<TargetPlan, PlanE
     };
 
     let units = derive(&target.schema, &target.declaration, document, target.format);
+    let recorded = by_parts(recorded, &units, target.format);
     let forcing = Forcing::of(force, &target.file);
-    let mut planner = Planner::new(document, target.format, forcing, recorded, &units);
+    let mut planner = Planner::new(document, target.format, forcing, &recorded, &units);
     planner.plan();
 
     let mut edits = planner.edits();
@@ -552,6 +553,8 @@ struct Kept {
     identities: BTreeSet<Vec<Step>>,
     /// The containers units are created in.
     containers: BTreeSet<Vec<Step>>,
+    /// The elements kept for their identity field, whatever else is in them.
+    elements: BTreeSet<Vec<Step>>,
 }
 
 impl Kept {
@@ -561,11 +564,13 @@ impl Kept {
 
     /// Whether something kept is at `at` or inside it.
     fn reaches(&self, at: &[Step]) -> bool {
-        [&self.values, &self.containers].into_iter().any(|kept| {
-            kept.range(at.to_vec()..)
-                .next()
-                .is_some_and(|next| next.starts_with(at))
-        })
+        [&self.values, &self.containers, &self.elements]
+            .into_iter()
+            .any(|kept| {
+                kept.range(at.to_vec()..)
+                    .next()
+                    .is_some_and(|next| next.starts_with(at))
+            })
     }
 }
 
@@ -658,10 +663,14 @@ impl<'a> Planner<'a> {
             .ledger
             .owned()
             .filter(|(_, standing)| within_any(&self.kept.theirs, &standing.at));
+        let left = self.ledger.elements().filter(|(_, element)| {
+            within_any(&self.kept.theirs, &element.at)
+                || !within_any(&self.kept.values, &element.at)
+        });
         let released: Vec<&UnitKey> = self
             .ledger
             .released()
-            .chain(theirs.map(|(key, _)| key))
+            .chain(theirs.chain(left).map(|(key, _)| key))
             .filter(|key| !declared.contains(key))
             .collect();
         for key in released {
@@ -678,6 +687,13 @@ impl<'a> Planner<'a> {
             }
             _ if matches!(unit.current, Current::Duplicated) => {
                 return Place::Blocked(Cause::Duplicate);
+            }
+            Located::Present(at, _) if unit.identity => {
+                return if self.ledger.identified(&unit.key, at) {
+                    Place::Mine(&declared.value)
+                } else {
+                    Place::Foreign(&declared.value)
+                };
             }
             Located::Duplicated => return Place::Blocked(Cause::Duplicate),
             Located::Present(at, held) => (at, Some(*held)),
@@ -735,6 +751,7 @@ impl<'a> Planner<'a> {
             Current::UnderScalar | Current::InWrongContainer
         );
         let commented = match &located {
+            Located::Present(..) if unit.identity => false,
             Located::Present(at, _) => self.loses_comment(at, &declared.value),
             Located::Missing { steps, found, .. } if misfit => {
                 self.loses_comment(steps, &empty(&segments[*found..]))
@@ -764,12 +781,14 @@ impl<'a> Planner<'a> {
             }
         }
         let commenting = owned && !conflicted;
-        self.keep(&unit.key, &located, writing || conflicted);
-        if let (Located::Present(at, _), false, false) = (&located, recorded, conflicted) {
+        self.keep(unit, &located, writing || conflicted);
+        if let (Located::Present(at, _), false, false) = (&located, recorded, conflicted)
+            && !unit.identity
+        {
             self.kept.theirs.insert(at.clone());
         }
         let read = located.at().map(<[Step]>::to_vec);
-        let comments = self.owned_comments(&unit.key, read.as_deref());
+        let comments = self.owned_comments(unit, read.as_deref());
         let placed = match decision.write {
             None => read.clone(),
             Some(value) => self.write(value, located, segments, misfit),
@@ -789,9 +808,13 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Keeps the value of the unit at `key`, or the container it is `created` in.
-    fn keep(&mut self, key: &UnitKey, located: &Located<'_>, created: bool) {
+    /// Keeps the value of a unit, or the container it is `created` in.
+    fn keep(&mut self, unit: &Unit, located: &Located<'_>, created: bool) {
         let at = match located {
+            Located::Present(at, _) if unit.identity => {
+                self.kept.elements.insert(at.clone());
+                at
+            }
             Located::Present(at, _) => {
                 self.kept.values.insert(at.clone());
                 at
@@ -802,7 +825,8 @@ impl<'a> Planner<'a> {
             }
             Located::Missing { .. } | Located::Duplicated => return,
         };
-        self.kept.identities.extend(identities(key.segments(), at));
+        let identities = identities(unit.key.segments(), at);
+        self.kept.identities.extend(identities);
     }
 
     /// Plans a unit's value write; the unit's position once replaces and creates are done.
@@ -864,10 +888,13 @@ impl<'a> Planner<'a> {
             self.take(at, false);
         }
         self.removals = removals;
-        let owned: BTreeSet<&UnitKey> = self.ledger.owned().map(|(key, _)| key).collect();
+        let owned = self.ledger.owned().chain(self.ledger.elements());
+        let owned: BTreeSet<&UnitKey> = owned.map(|(key, _)| key).collect();
         let orphaned = self.notes.iter().filter(|note| {
             owned.contains(note.unit)
                 && !within_any(&self.kept.values, &note.at)
+                && !self.kept.elements.contains(&note.at)
+                && !self.kept.identities.contains(&note.at)
                 && holds(&self.document.notes, &note.at, note.comment)
         });
         self.comment_edits
@@ -886,10 +913,13 @@ impl<'a> Planner<'a> {
         let kept = self.kept.reaches(at);
         let commented = self.ledger.created(at) && self.keeps_comment(at);
         if !kept && !commented {
-            let stands = self
-                .ledger
-                .owned()
-                .any(|(_, standing)| standing.at.starts_with(at) || at.starts_with(&standing.at));
+            let stands =
+                self.ledger.owned().any(|(_, standing)| {
+                    standing.at.starts_with(at) || at.starts_with(&standing.at)
+                }) || self
+                    .ledger
+                    .elements()
+                    .any(|(_, element)| element.at.starts_with(at));
             return stands.then(|| at.to_vec()).into_iter().collect();
         }
         let identity = self.ledger.identity(at).filter(|_| !kept);
@@ -906,26 +936,27 @@ impl<'a> Planner<'a> {
     fn take(&mut self, at: &[Step], commented: bool) {
         let cause = ValueCause::InnerComment;
         for (key, recorded, entry) in self.holders(at) {
-            let outcome = match (commented, self.force.forces(key, cause)) {
+            let outcome = match (commented, self.force.forces(&key, cause)) {
                 (false, _) => Outcome::Removed,
                 (true, true) => Outcome::Forced(cause),
                 (true, false) => {
                     self.entries.insert(recorded.clone(), entry);
-                    conflict(key, Cause::Value(cause))
+                    conflict(&key, Cause::Value(cause))
                 }
             };
-            self.report(key, outcome);
+            self.report(&key, outcome);
         }
     }
 
     /// The keys that name the tool's values at `at`, each with the entry that records it: its
     /// own, or that of the value around it.
-    fn holders(&self, at: &[Step]) -> Vec<(&'a UnitKey, &'a UnitKey, Entry)> {
+    fn holders(&self, at: &[Step]) -> Vec<(UnitKey, &'a UnitKey, Entry)> {
         let inside: Vec<_> = self
             .ledger
             .owned()
+            .chain(self.ledger.elements())
             .filter(|(_, standing)| standing.at.starts_with(at))
-            .map(|(key, standing)| (key, key, standing.entry))
+            .map(|(key, standing)| (key.clone(), key, standing.entry))
             .collect();
         let around = self
             .ledger
@@ -942,22 +973,32 @@ impl<'a> Planner<'a> {
                 let located = locate(&self.document.value, unit.key.segments(), self.format);
                 located.at().is_some_and(|part| part.starts_with(at))
             })
-            .map(|unit| (&unit.key, whole, standing.entry))
+            .map(|unit| (unit.key.clone(), whole, standing.entry))
             .collect();
         if parts.is_empty() {
-            vec![(whole, whole, standing.entry)]
+            let split = self.kept.elements.contains(&standing.at);
+            let field = split.then(|| inside_of(whole, &at[standing.at.len()..]));
+            let key = field.unwrap_or_else(|| whole.clone());
+            vec![(key, whole, standing.entry)]
         } else {
             parts
         }
     }
 
-    /// The comments the tool wrote in the unit at `key`, whichever unit they were recorded for.
-    fn owned_comments(&self, key: &UnitKey, read: Option<&[Step]>) -> Vec<Comment> {
+    /// The comments the tool wrote in a unit, whichever unit they were recorded for; for an
+    /// element's identity alone, those beside the element and its identity field.
+    fn owned_comments(&self, unit: &Unit, read: Option<&[Step]>) -> Vec<Comment> {
+        let key = &unit.key;
         let mut owned = self.recorded_comments.get(key).cloned().unwrap_or_default();
+        if unit.identity {
+            let field = key.segments().last().and_then(Segment::field);
+            owned.retain(|comment| field.is_some_and(|field| beside(comment, field)));
+            return owned;
+        }
         let others = self
             .notes
             .iter()
-            .filter(|note| note.unit != key && self.ledger.stands(note.unit));
+            .filter(|note| note.unit != key && self.ledger.holds(note.unit));
         for note in others {
             let Some(within) = read.and_then(|at| note.at.strip_prefix(at)) else {
                 continue;
@@ -1385,6 +1426,17 @@ fn holds(notes: &BTreeMap<Vec<Step>, Notes>, at: &[Step], comment: &Comment) -> 
     })
 }
 
+/// The address of what the map keys among `steps` lead to from the element at `element`.
+fn inside_of(element: &UnitKey, steps: &[Step]) -> UnitKey {
+    let keys = steps.iter().map_while(|step| match step {
+        Step::Key(key) => Some(Segment::Key(key.clone())),
+        Step::Index(_) => None,
+    });
+    UnitKey::of(&Path {
+        segments: element.segments().iter().cloned().chain(keys).collect(),
+    })
+}
+
 /// The address of the container `segments` lead to; `None` inside a set element.
 fn address(segments: &[Segment]) -> Option<UnitKey> {
     let inside = segments
@@ -1728,6 +1780,7 @@ repos = [{ id = "mypy", args = ["-v"] }]
                     r#"repos[id="ruff"].args[="--fix"]"#.to_owned(),
                     Outcome::Removed
                 ),
+                (r#"repos[id="mypy"]"#.to_owned(), Outcome::Created),
                 (
                     r#"repos[id="mypy"].args[="-v"]"#.to_owned(),
                     Outcome::Created
@@ -1742,6 +1795,10 @@ repos = [{ id = "mypy", args = ["-v"] }]
                 ("seed".to_owned(), seeded(&text("s"))),
                 ("seed_new".to_owned(), seeded(&text("n"))),
                 ("relabel".to_owned(), seeded(&text("w"))),
+                (
+                    r#"repos[id="mypy"]"#.to_owned(),
+                    owned(&toml_value(r#"{ id = "mypy" }"#))
+                ),
                 (
                     r#"repos[id="mypy"].args[="-v"]"#.to_owned(),
                     owned(&text("-v"))

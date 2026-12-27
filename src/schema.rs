@@ -28,13 +28,13 @@ pub struct Schema {
 }
 
 impl Schema {
-    /// Fails on an entry ending in `[]`, since a refined element takes no identity of its own;
+    /// Fails on an entry ending in `[]` other than `Members`, the one identity it takes;
     /// on an entry nested inside an atomic unit: below another entry other than through a `[]`
     /// refining its keyed elements or members or a named member with an entry of its own, or
     /// below a `[]` with no such entry; and on a `Members` container refining its members both
     /// through `[]` and by name.
     pub(crate) fn validate(&self) -> Result<(), SchemaError> {
-        for (path, _) in &self.entries {
+        for (path, identity) in &self.entries {
             let segments = &path.segments;
             let nested = |atomic: &[Segment]| SchemaError::NestedInAtomic {
                 path: path.clone(),
@@ -42,7 +42,7 @@ impl Schema {
                     segments: atomic.to_vec(),
                 },
             };
-            if segments.last() == Some(&Segment::Any) {
+            if segments.last() == Some(&Segment::Any) && *identity != Identity::Members {
                 return Err(SchemaError::RefinedElement { path: path.clone() });
             }
             for (container, identity) in &self.entries {
@@ -89,6 +89,11 @@ impl Schema {
             .iter()
             .find(|(entry, _)| entry.segments == path)
             .map_or(Identity::Atomic, |(_, identity)| identity.clone())
+    }
+
+    /// Whether each field of the elements or members at `path`, ending in `[]`, is a unit.
+    pub(crate) fn refines_all(&self, path: &[Segment]) -> bool {
+        path.last() == Some(&Segment::Any) && self.identity(path) == Identity::Members
     }
 
     /// Whether `member` names one member of a `Members` container, `container` being that
@@ -185,6 +190,9 @@ mod tests {
                 ("lint.select", Identity::Set),
                 ("repos", Identity::Keyed("id".to_owned())),
                 ("repos[].args", Identity::Set),
+                ("hooks", Identity::Keyed("name".to_owned())),
+                ("hooks[]", Identity::Members),
+                ("hooks[].args", Identity::Set),
                 ("mcpServers", Identity::Members),
                 ("mcpServers[].env", Identity::Members),
                 ("workspace", Identity::Members),
