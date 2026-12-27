@@ -5,7 +5,7 @@ use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstContainerNode, CstInputValue, CstLeafNode, CstNode, CstRootNode};
 use serde_json::{Number, Value as Json};
 
-use super::{Document, Edit, Notes, Step, body};
+use super::{Document, Note, Notes, Placed, Step, Write, body, places};
 use crate::comment::Slot;
 use crate::error::FormatError;
 use crate::value::Value;
@@ -29,13 +29,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Document, FormatError> {
     })
 }
 
-pub(crate) fn edit<'a>(
-    bytes: &[u8],
-    edits: impl IntoIterator<Item = &'a Edit>,
-) -> Result<Vec<u8>, FormatError> {
+pub(super) fn write(bytes: &[u8], writes: &[Write]) -> Result<Vec<u8>, FormatError> {
     let mut text = utf8(bytes)?.to_owned();
-    for edit in edits {
-        text = apply(&document(&text)?, edit).ok_or(FormatError::UnfitEdit)?;
+    for write in writes {
+        text = apply(&document(&text)?, write).ok_or(FormatError::UnfitEdit)?;
     }
     Ok(text.into_bytes())
 }
@@ -87,7 +84,8 @@ impl Reader {
                         .children()
                         .iter()
                         .filter(|part| part.is_comment())
-                        .count();
+                        .flat_map(lines)
+                        .collect();
                     let name = property.name()?.decoded_value().ok()?;
                     Some((Step::Key(name), loose))
                 });
@@ -127,7 +125,7 @@ impl Reader {
                         return None;
                     }
                     index += 1;
-                    Some((Step::Index(index - 1), 0))
+                    Some((Step::Index(index - 1), Vec::new()))
                 });
                 let mut inside = commented(&node.children());
                 let mut elements = Vec::new();
@@ -151,24 +149,24 @@ impl Reader {
     }
 
     /// Notes the comments among a container's `children`, whose members `member` names with
-    /// the count of comments inside them: a line comment ending a member's line trails it,
+    /// the comments inside them: a line comment ending a member's line trails it,
     /// line comments on lines of their own go above the next member, and any other comment
     /// is loose in the container.
     fn note(
         &mut self,
         children: &[CstNode],
-        mut member: impl FnMut(&CstNode) -> Option<(Step, usize)>,
+        mut member: impl FnMut(&CstNode) -> Option<(Step, Vec<String>)>,
     ) {
         let mut above = Vec::new();
         let mut line: Option<Vec<Step>> = None;
         let mut clean = true;
-        let mut loose = 0;
+        let mut loose = Vec::new();
         for child in children {
             if let Some((step, inside)) = member(child) {
                 let at = [self.at.as_slice(), &[step]].concat();
                 let notes = self.notes.entry(at.clone()).or_default();
                 notes.above.append(&mut above);
-                notes.loose += inside;
+                notes.loose.extend(inside);
                 line = Some(at);
                 clean = false;
             } else if child.is_newline() {
@@ -183,16 +181,17 @@ impl Reader {
                 match (text.starts_with("//"), trailed) {
                     (true, Some(notes)) => notes.trailing = Some(body(&text, "//").to_owned()),
                     (true, None) if clean => above.push(body(&text, "//").to_owned()),
-                    _ => loose += 1,
+                    _ => loose.extend(lines(child)),
                 }
                 clean = false;
             } else if !child.is_whitespace() {
                 clean = false;
             }
         }
-        loose += above.len();
-        if loose > 0 {
-            self.notes.entry(self.at.clone()).or_default().loose += loose;
+        loose.append(&mut above);
+        if !loose.is_empty() {
+            let notes = self.notes.entry(self.at.clone()).or_default();
+            notes.loose.extend(loose);
         }
     }
 
@@ -209,6 +208,20 @@ impl Reader {
         }
         (value, inside)
     }
+}
+
+fn lines(comment: &CstNode) -> Vec<String> {
+    let text = comment.to_string();
+    let Some(block) = text.strip_prefix("/*") else {
+        return vec![body(&text, "//").to_owned()];
+    };
+    block
+        .trim_end_matches("*/")
+        .lines()
+        .map(|line| line.trim().trim_start_matches('*').trim())
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn commented(children: &[CstNode]) -> bool {
@@ -232,14 +245,28 @@ fn number_value(text: &str) -> Result<Value, FormatError> {
         .map_or_else(|_| Value::BigInteger(text.to_owned()), Value::Integer))
 }
 
-/// The text of `root` after `edit`.
-fn apply(root: &CstRootNode, edit: &Edit) -> Option<String> {
-    match edit {
-        Edit::Replace { at, value } => replace(root, at, encode(value)?)?,
-        Edit::Create { at, value } => return create(root, at, encode(value)?),
-        Edit::Remove { at } => return remove(root, at),
-        Edit::Uncomment { at, slot, text } => return uncomment(root, at, *slot, text),
-        Edit::Comment { at, slot, text } => return comment(root, at, *slot, text),
+/// The text of `root` after `write`.
+fn apply(root: &CstRootNode, write: &Write) -> Option<String> {
+    match write {
+        Write::Set(Placed { at, value }) => {
+            let value = encode(value)?;
+            if let Some(text) = replace_on_line(root, at, &value) {
+                return Some(text);
+            }
+            replace(root, at, value)?;
+        }
+        Write::Insert(Placed { at, value }) => return create(root, at, encode(value)?),
+        Write::Remove(at) => return remove(root, at),
+        Write::Uncomment(Note { at, slot, text }) => return uncomment(root, at, *slot, text),
+        Write::Comment(Note { at, slot, text }) => {
+            let member = member(root, at)?;
+            return Some(comment(root, &member, *slot, text).unwrap_or_else(|| root.to_string()));
+        }
+        Write::Carry(Note { at, slot, text }) => {
+            let carried = places(at, *slot)
+                .find_map(|(at, slot)| comment(root, &member(root, at)?, slot, text));
+            return Some(carried.unwrap_or_else(|| root.to_string()));
+        }
     }
     Some(root.to_string())
 }
@@ -287,12 +314,11 @@ fn uncomment(root: &CstRootNode, at: &[Step], slot: Slot, text: &str) -> Option<
     Some(written)
 }
 
-/// The text of `root` with the line comment `text` in `slot` beside the member at `at`,
-/// unchanged when the member does not start its line or something follows it on its line.
-fn comment(root: &CstRootNode, at: &[Step], slot: Slot, text: &str) -> Option<String> {
-    let member = member(root, at)?;
+/// The text of `root` with the line comment `text` in `slot` beside `member`; `None` when the
+/// member does not start its line or something follows it there.
+fn comment(root: &CstRootNode, member: &CstNode, slot: Slot, text: &str) -> Option<String> {
     let mut written = root.to_string();
-    let start = offset(&member);
+    let start = offset(member);
     let line = written[..start]
         .rfind('\n')
         .map_or(0, |newline| newline + 1);
@@ -308,18 +334,34 @@ fn comment(root: &CstRootNode, at: &[Step], slot: Slot, text: &str) -> Option<St
                 |comma| offset(&comma.into()) + 1,
             );
             let rest = written[end..].split('\n').next().unwrap_or_default();
-            if rest.trim().is_empty() {
-                written.insert_str(end, &format!(" {comment}"));
+            if !rest.trim().is_empty() {
+                return None;
             }
+            written.insert_str(end, &format!(" {comment}"));
         }
         Slot::Above => {
             let indent = written[line..start].to_owned();
-            if indent.trim().is_empty() {
-                written.insert_str(line, &format!("{indent}{comment}\n"));
+            if !indent.trim().is_empty() {
+                return None;
             }
+            written.insert_str(line, &format!("{indent}{comment}\n"));
         }
     }
     Some(written)
+}
+
+/// The text of `root` with `value` on the line of the object or list around it; `None` where
+/// that one spans several lines.
+fn replace_on_line(root: &CstRootNode, at: &[Step], value: &CstInputValue) -> Option<String> {
+    let around = locate(root, at.split_last()?.1)?;
+    if around.to_string().contains('\n') {
+        return None;
+    }
+    let held = locate(root, at)?;
+    let start = offset(&held);
+    let mut text = root.to_string();
+    text.replace_range(start..start + held.to_string().len(), &inline(value));
+    Some(text)
 }
 
 fn replace(root: &CstRootNode, at: &[Step], value: CstInputValue) -> Option<()> {
@@ -339,7 +381,7 @@ fn replace(root: &CstRootNode, at: &[Step], value: CstInputValue) -> Option<()> 
     .map(drop)
 }
 
-/// Appends `value` at the end of its parent, creating missing parents around it.
+/// Puts `value` in its place in its parent, creating missing parents around it.
 fn create(root: &CstRootNode, at: &[Step], value: CstInputValue) -> Option<String> {
     let Some(mut parent) = root.value() else {
         root.set_value(nest(at, value));
@@ -349,13 +391,13 @@ fn create(root: &CstRootNode, at: &[Step], value: CstInputValue) -> Option<Strin
     for (depth, step) in parents.iter().enumerate() {
         match child(&parent, step) {
             Some(next) => parent = next,
-            None => return append(root, &parent, step, nest(&at[depth + 1..], value)),
+            None => return insert(root, &parent, step, nest(&at[depth + 1..], value)),
         }
     }
     if matches!(last, Step::Key(_)) && child(&parent, last).is_some() {
         return None;
     }
-    append(root, &parent, last, value)
+    insert(root, &parent, last, value)
 }
 
 /// `value` inside the containers that the steps `below` it lead through.
@@ -366,26 +408,26 @@ fn nest(below: &[Step], value: CstInputValue) -> CstInputValue {
     })
 }
 
-fn append(
+fn insert(
     root: &CstRootNode,
     parent: &CstNode,
     step: &Step,
     value: CstInputValue,
 ) -> Option<String> {
-    if let Some(text) = append_on_line(root, parent, step, &value) {
+    if let Some(text) = insert_on_line(root, parent, step, &value) {
         return Some(text);
     }
     match step {
         Step::Key(key) => drop(parent.as_object()?.append(key, value)),
-        Step::Index(_) => drop(parent.as_array()?.append(value)),
+        Step::Index(index) => drop(parent.as_array()?.insert(*index, value)),
     }
     Some(root.to_string())
 }
 
-/// The text of `root` with a member or element appended on the line of `parent`, in the spacing
-/// of its last ones; `None` when `parent` is empty or spans several lines, which `append` of
-/// `CstObject` and `CstArray` handles.
-fn append_on_line(
+/// The text of `root` with a member or element put in on the line of `parent`, in the spacing
+/// of its last ones; `None` when `parent` is empty or spans several lines, which `CstObject`
+/// and `CstArray` handle.
+fn insert_on_line(
     root: &CstRootNode,
     parent: &CstNode,
     step: &Step,
@@ -425,7 +467,13 @@ fn append_on_line(
         .and_then(|previous| previous.trailing_comma()?.next_sibling()?.as_whitespace())
         .map_or_else(|| " ".to_owned(), |space| space.value());
     let member = format!("{name}{}", inline(value));
-    let (position, inserted) = if let Some(comma) = last.trailing_comma() {
+    let next = match step {
+        Step::Key(_) => None,
+        Step::Index(index) => members.get(*index),
+    };
+    let (position, inserted) = if let Some(next) = next {
+        (offset(next), format!("{member},{space}"))
+    } else if let Some(comma) = last.trailing_comma() {
         (offset(&comma.into()) + 1, format!("{space}{member},"))
     } else {
         (
@@ -613,10 +661,10 @@ fn encode(value: &Value) -> Option<CstInputValue> {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use super::{edit, encodable, parse};
+    use super::{encodable, parse};
     use crate::comment::Slot;
     use crate::error::FormatError;
-    use crate::format::{self, Edit, Format, Notes, Step};
+    use crate::format::{self, Changes, Format, Notes, Step};
     use crate::value::{Datetime, Value};
 
     fn at(keys: &[&str]) -> Vec<Step> {
@@ -644,8 +692,8 @@ mod tests {
         )
     }
 
-    fn edited(source: &str, edits: &[Edit]) -> String {
-        String::from_utf8(format::edit(Format::Json, source.as_bytes(), edits).unwrap()).unwrap()
+    fn edited(source: &str, changes: &Changes) -> String {
+        String::from_utf8(format::edit(Format::Json, source.as_bytes(), changes).unwrap()).unwrap()
     }
 
     #[test]
@@ -735,46 +783,35 @@ mod tests {
             b"{\n  // the editor\n  \"editor\": {\n    \"tab\": 2, // two\n    \"wrap\": true /* why */\n  },\n  \"list\": [\n    \"a\", // pin\n    // b next\n    \"b\"\n    // stray\n  ]\n}\n",
         )
         .unwrap();
-        let notes = |above: &[&str], trailing: Option<&str>, loose| Notes {
+        let notes = |above: &[&str], trailing: Option<&str>, loose: &[&str]| Notes {
             above: above.iter().map(|line| (*line).to_owned()).collect(),
             trailing: trailing.map(str::to_owned),
-            loose,
+            loose: loose.iter().map(|line| (*line).to_owned()).collect(),
         };
         assert_eq!(
             document.notes,
             BTreeMap::from([
-                (at(&["editor"]), notes(&["the editor"], None, 1)),
-                (at(&["editor", "tab"]), notes(&[], Some("two"), 0)),
-                (at(&["list"]), notes(&[], None, 1)),
-                (element(&["list"], 0), notes(&[], Some("pin"), 0)),
-                (element(&["list"], 1), notes(&["b next"], None, 0)),
+                (at(&["editor"]), notes(&["the editor"], None, &["why"])),
+                (at(&["editor", "tab"]), notes(&[], Some("two"), &[])),
+                (at(&["list"]), notes(&[], None, &["stray"])),
+                (element(&["list"], 0), notes(&[], Some("pin"), &[])),
+                (element(&["list"], 1), notes(&["b next"], None, &[])),
             ])
         );
     }
 
     #[test]
     fn edit_takes_out_and_puts_in_comments_beside_values() {
-        let comment = |at: Vec<Step>, slot, text: &str| Edit::Comment {
-            at,
-            slot,
-            text: text.to_owned(),
-        };
-        let uncomment = |at: Vec<Step>, slot, text: &str| Edit::Uncomment {
-            at,
-            slot,
-            text: text.to_owned(),
-        };
         let source = "{\n  // mine\n  \"a\": 1, // v1\n  \"b\": [\n    \"x\"\n  ]\n}\n";
         assert_eq!(
             edited(
                 source,
-                &[
-                    uncomment(at(&["a"]), Slot::Trailing, "v1"),
-                    uncomment(at(&["a"]), Slot::Above, "mine"),
-                    comment(at(&["a"]), Slot::Trailing, "v2"),
-                    comment(element(&["b"], 0), Slot::Trailing, "pin"),
-                    comment(at(&["b"]), Slot::Above, "the list"),
-                ],
+                &Changes::default()
+                    .uncomment(at(&["a"]), Slot::Trailing, "v1")
+                    .uncomment(at(&["a"]), Slot::Above, "mine")
+                    .comment(at(&["a"]), Slot::Trailing, "v2")
+                    .comment(element(&["b"], 0), Slot::Trailing, "pin")
+                    .comment(at(&["b"]), Slot::Above, "the list"),
             ),
             "{\n  \"a\": 1, // v2\n  // the list\n  \"b\": [\n    \"x\" // pin\n  ]\n}\n",
         );
@@ -782,10 +819,9 @@ mod tests {
         assert_eq!(
             edited(
                 inline,
-                &[
-                    comment(at(&["a"]), Slot::Trailing, "no room"),
-                    comment(at(&["b"]), Slot::Above, "no line"),
-                ],
+                &Changes::default()
+                    .comment(at(&["a"]), Slot::Trailing, "no room")
+                    .comment(at(&["b"]), Slot::Above, "no line"),
             ),
             inline,
         );
@@ -810,21 +846,12 @@ mod tests {
 "#;
         let output = edited(
             source,
-            &[
-                Edit::Replace {
-                    at: at(&["owner"]),
-                    value: text("you"),
-                },
-                Edit::Remove { at: at(&["gone"]) },
-                Edit::Remove {
-                    at: element(&["list"], 1),
-                },
-                Edit::Replace {
-                    at: element(&["list"], 2),
-                    value: text("C"),
-                },
-                Edit::Remove { at: at(&["next"]) },
-            ],
+            &Changes::default()
+                .replace(at(&["owner"]), text("you"))
+                .remove(at(&["gone"]))
+                .remove(element(&["list"], 1))
+                .replace(element(&["list"], 2), text("C"))
+                .remove(at(&["next"])),
         );
         assert_eq!(
             output,
@@ -845,16 +872,14 @@ mod tests {
         assert_eq!(
             edited(
                 "{\"a\": 1, // keep\n \"b\": 2}",
-                &[Edit::Remove { at: at(&["a"]) }],
+                &Changes::default().remove(at(&["a"])),
             ),
             "{// keep\n \"b\": 2}",
         );
 
         let emptied = edited(
             r#"{"keep": {"only": "x"}, "other": 1}"#,
-            &[Edit::Remove {
-                at: at(&["keep", "only"]),
-            }],
+            &Changes::default().remove(at(&["keep", "only"])),
         );
         assert_eq!(
             parse(emptied.as_bytes()).unwrap().value,
@@ -875,20 +900,10 @@ mod tests {
         assert_eq!(
             edited(
                 NESTED,
-                &[
-                    Edit::Create {
-                        at: at(&["a", "z"]),
-                        value: Value::Integer(3),
-                    },
-                    Edit::Create {
-                        at: element(&["list"], 2),
-                        value: Value::Integer(3),
-                    },
-                    Edit::Create {
-                        at: at(&["b", "c"]),
-                        value: Value::Boolean(true),
-                    },
-                ],
+                &Changes::default()
+                    .create(at(&["a", "z"]), Value::Integer(3))
+                    .create(element(&["list"], 2), Value::Integer(3))
+                    .create(at(&["b", "c"]), Value::Boolean(true)),
             ),
             r#"{
     "a": {
@@ -913,16 +928,9 @@ mod tests {
   "end": 1,
 }
 "#,
-                &[
-                    Edit::Create {
-                        at: element(&["tail"], 1),
-                        value: text("q"),
-                    },
-                    Edit::Create {
-                        at: at(&["new"]),
-                        value: text("v"),
-                    },
-                ],
+                &Changes::default()
+                    .create(element(&["tail"], 1), text("q"))
+                    .create(at(&["new"]), text("v")),
             ),
             r#"{
   "tail": [
@@ -939,20 +947,14 @@ mod tests {
         assert_eq!(
             edited(
                 r#"{"keep": { "only": "x" }, "z": 1}"#,
-                &[Edit::Create {
-                    at: at(&["keep", "w"]),
-                    value: Value::Integer(1),
-                }],
+                &Changes::default().create(at(&["keep", "w"]), Value::Integer(1)),
             ),
             r#"{"keep": { "only": "x", "w": 1 }, "z": 1}"#,
         );
         assert_eq!(
             edited(
                 r#"{"a": 1}"#,
-                &[Edit::Create {
-                    at: at(&["b"]),
-                    value: Value::Integer(1),
-                }],
+                &Changes::default().create(at(&["b"]), Value::Integer(1)),
             ),
             r#"{"a": 1, "b": 1}"#,
         );
@@ -962,52 +964,58 @@ mod tests {
     fn edits_of_a_list_or_object_on_one_line_leave_it_on_one_line() {
         let list = |index| element(&["x"], index);
         let table = map([("id", text("a")), ("n", Value::Integer(1))]);
-        let append = |index, value: &Value| Edit::Create {
-            at: list(index),
-            value: value.clone(),
-        };
-        let remove = |at| Edit::Remove { at };
-        for (source, edits, output) in [
+        for (source, changes, output) in [
             (
                 r#"{"x": ["a", "b", "c"]}"#,
-                vec![remove(list(0))],
+                Changes::default().remove(list(0)),
                 r#"{"x": ["b", "c"]}"#,
             ),
             (
                 r#"{"x": [ "a", "b", "c" ]}"#,
-                vec![remove(list(0)), remove(list(1))],
+                Changes::default().remove(list(0)).remove(list(1)),
                 r#"{"x": [ "c" ]}"#,
             ),
             (
                 r#"{"x": ["a", "b", "c"]}"#,
-                vec![remove(list(1)), remove(list(2))],
+                Changes::default().remove(list(1)).remove(list(2)),
                 r#"{"x": ["a"]}"#,
             ),
             (
                 r#"{"x": 1, "y": 2}"#,
-                vec![remove(at(&["x"]))],
+                Changes::default().remove(at(&["x"])),
                 r#"{"y": 2}"#,
             ),
             (
+                r#"{"x": 1, "y": 2}"#,
+                Changes::default().replace(at(&["x"]), Value::List(vec![table.clone()])),
+                r#"{"x": [{ "id": "a", "n": 1 }], "y": 2}"#,
+            ),
+            (
                 r#"{"x": ["a", "b"]}"#,
-                vec![append(2, &table)],
+                Changes::default().create(list(2), table.clone()),
                 r#"{"x": ["a", "b", { "id": "a", "n": 1 }]}"#,
             ),
             (
                 r#"{"x": ["a","b",]}"#,
-                vec![append(2, &table)],
+                Changes::default().create(list(2), table.clone()),
                 r#"{"x": ["a","b", { "id": "a", "n": 1 },]}"#,
             ),
             (
                 r#"{"x": ["a", "b"]}"#,
-                vec![append(2, &table), remove(list(0)), remove(list(1))],
+                Changes::default()
+                    .create(list(2), table.clone())
+                    .remove(list(0))
+                    .remove(list(1)),
                 r#"{"x": [{ "id": "a", "n": 1 }]}"#,
             ),
         ] {
-            assert_eq!(edited(source, &edits), output, "{source}");
+            assert_eq!(edited(source, &changes), output, "{source}");
         }
         let table_over_lines = "{\"x\": [{\n  \"id\": \"b\"\n}]}";
-        let appended = edited(table_over_lines, &[append(1, &table)]);
+        let appended = edited(
+            table_over_lines,
+            &Changes::default().create(list(1), table.clone()),
+        );
         assert!(appended.contains("\"n\": 1\n"), "{appended}");
     }
 
@@ -1016,16 +1024,9 @@ mod tests {
         assert_eq!(
             edited(
                 NESTED,
-                &[
-                    Edit::Create {
-                        at: element(&["list"], 2),
-                        value: Value::Integer(3),
-                    },
-                    Edit::Create {
-                        at: element(&["list"], 2),
-                        value: Value::Integer(4),
-                    },
-                ],
+                &Changes::default()
+                    .create(element(&["list"], 2), Value::Integer(3))
+                    .create(element(&["list"], 2), Value::Integer(4)),
             ),
             NESTED.replace("[1, 2]", "[1, 2, 3, 4]"),
         );
@@ -1038,10 +1039,7 @@ mod tests {
                 format::edit(
                     Format::Json,
                     source.as_bytes(),
-                    &[Edit::Create {
-                        at: unfit,
-                        value: Value::Integer(2),
-                    }],
+                    &Changes::default().create(unfit, Value::Integer(2)),
                 ),
                 Err(FormatError::UnfitEdit),
             );
@@ -1053,10 +1051,7 @@ mod tests {
         for float in [1e16, 1e300, 1.0, 0.5] {
             let written = edited(
                 "{}",
-                &[Edit::Create {
-                    at: at(&["f"]),
-                    value: Value::Float(float),
-                }],
+                &Changes::default().create(at(&["f"]), Value::Float(float)),
             );
             assert_eq!(
                 parse(written.as_bytes()).unwrap().value,
@@ -1071,16 +1066,9 @@ mod tests {
         assert_eq!(
             edited(
                 "",
-                &[
-                    Edit::Create {
-                        at: at(&["top"]),
-                        value: Value::Integer(1),
-                    },
-                    Edit::Create {
-                        at: at(&["tool", "owner"]),
-                        value: text("you"),
-                    },
-                ],
+                &Changes::default()
+                    .create(at(&["top"]), Value::Integer(1))
+                    .create(at(&["tool", "owner"]), text("you")),
             ),
             r#"{
   "top": 1,
@@ -1092,10 +1080,7 @@ mod tests {
         );
         let args = edited(
             "",
-            &[Edit::Create {
-                at: element(&["args"], 0),
-                value: text("--fix"),
-            }],
+            &Changes::default().create(element(&["args"], 0), text("--fix")),
         );
         assert!(args.ends_with("}\n") && !args.ends_with("\n\n"), "{args:?}");
         assert_eq!(
@@ -1107,28 +1092,21 @@ mod tests {
     #[test]
     fn edit_refuses_unfit_edits() {
         for unfit in [
-            Edit::Create {
-                at: at(&["a", "x", "deep"]),
-                value: Value::Integer(1),
-            },
-            Edit::Replace {
-                at: element(&["list"], 5),
-                value: Value::Integer(1),
-            },
-            Edit::Remove {
-                at: at(&["a", "missing"]),
-            },
+            Changes::default().create(at(&["a", "x", "deep"]), Value::Integer(1)),
+            Changes::default().replace(element(&["list"], 5), Value::Integer(1)),
+            Changes::default().remove(at(&["a", "missing"])),
         ] {
             assert_eq!(
-                edit(NESTED.as_bytes(), &[unfit]),
-                Err(FormatError::UnfitEdit),
+                format::edit(Format::Json, NESTED.as_bytes(), &unfit),
+                Err(FormatError::UnfitEdit)
             );
         }
     }
 
     #[test]
     fn edit_removes_a_member_keeping_the_comments_on_its_line() {
-        let remove = |source: &str, keys: &[&str]| edited(source, &[Edit::Remove { at: at(keys) }]);
+        let remove =
+            |source: &str, keys: &[&str]| edited(source, &Changes::default().remove(at(keys)));
         assert_eq!(
             remove("{\n  \"a\": 1, // note\n  \"b\": 2\n}\n", &["a"]),
             "{\n  // note\n  \"b\": 2\n}\n",

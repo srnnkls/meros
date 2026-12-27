@@ -2441,7 +2441,7 @@ fn ac62_an_owned_change_in_a_workflow_keeps_the_text_of_untouched_scalars() {
     applied(declared("bbb", adopted));
     assert_eq!(
         String::from_utf8(bytes(&file)).unwrap(),
-        "on: push\njobs:\n  test:\n    runs-on: 'ubuntu-latest'\n    steps:\n      - uses: actions/checkout@bbb # v4\n      - run: |\n          cargo test\n          cargo clippy\n"
+        workflow.replace("aaa", "bbb")
     );
 }
 
