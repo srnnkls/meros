@@ -2983,11 +2983,312 @@ fn ac78_force_select_never_sees_a_structural_conflict() {
     );
 }
 
+/// The schema of a list of bans keyed by `crate`, each table owned field by field.
+fn bans() -> Schema {
+    schema([
+        ("deny", Identity::Keyed("crate".to_owned())),
+        ("deny[]", Identity::Members),
+    ])
+}
+
+/// Declares the bans in `file`, each table as inline TOML.
+fn denying(file: &std::path::Path, tables: &str, record: Record) -> Target {
+    let format = match file.extension().and_then(|extension| extension.to_str()) {
+        Some("json") => Format::Json,
+        Some("yml") => Format::Yaml,
+        _ => Format::Toml,
+    };
+    let tables: serde_json::Value = serde_json::from_str(tables).unwrap();
+    target(
+        file,
+        format,
+        bans(),
+        enforce([("deny", from_json(&tables))]),
+        record,
+    )
+}
+
+fn from_json(json: &serde_json::Value) -> Value {
+    match json {
+        serde_json::Value::String(value) => text(value),
+        serde_json::Value::Array(values) => Value::List(values.iter().map(from_json).collect()),
+        serde_json::Value::Object(members) => Value::Map(
+            members
+                .iter()
+                .map(|(name, value)| (name.clone(), from_json(value)))
+                .collect(),
+        ),
+        other => panic!("no value for {other}"),
+    }
+}
+
 fn named_outcomes(outcomes: &BTreeMap<UnitKey, Outcome>) -> Vec<(&str, &Outcome)> {
     outcomes
         .iter()
         .map(|(key, outcome)| (key.as_str(), outcome))
         .collect()
+}
+
+#[test]
+fn ac79_a_refined_element_declared_by_its_key_alone_is_created_and_goes_again() {
+    let dir = scratch("ac79");
+    for name in ["a.toml", "a.json", "a.yml"] {
+        let file = dir.join(name);
+        let created = applied(denying(&file, r#"[{"crate": "atty"}]"#, Record::default()));
+        assert_eq!(
+            named_outcomes(&created.outcomes),
+            [(r#"deny[crate="atty"]"#, &Outcome::Created)],
+            "{name}"
+        );
+        assert!(String::from_utf8(bytes(&file)).unwrap().contains("atty"));
+
+        let again = applied(denying(&file, r#"[{"crate": "atty"}]"#, created.record));
+        assert_eq!(
+            named_outcomes(&again.outcomes),
+            [(r#"deny[crate="atty"]"#, &Outcome::Unchanged)],
+            "{name}"
+        );
+
+        let dropped = applied(denying(&file, "[]", again.record));
+        assert_eq!(
+            named_outcomes(&dropped.outcomes),
+            [(r#"deny[crate="atty"]"#, &Outcome::Removed)],
+            "{name}"
+        );
+        assert!(!String::from_utf8(bytes(&file)).unwrap().contains("atty"));
+        assert!(dropped.record.entries.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn ac80_a_field_someone_adds_to_a_refined_element_stays_theirs() {
+    let file = scratch("ac80").join("a.toml");
+    let created = applied(denying(
+        &file,
+        r#"[{"crate": "atty"}, {"crate": "redb", "reason": "one writer"}]"#,
+        Record::default(),
+    ));
+    let edited = String::from_utf8(bytes(&file))
+        .unwrap()
+        .replace("crate = \"atty\"\n", "crate = \"atty\"\nversion = \"1\"\n")
+        .replace(
+            "reason = \"one writer\"\n",
+            "reason = \"one writer\"\nversion = \"2\"\n",
+        );
+    fs::write(&file, edited).unwrap();
+
+    let grown = applied(denying(
+        &file,
+        r#"[{"crate": "atty", "reason": "old"}, {"crate": "redb", "reason": "one writer", "wrappers": ["store"]}]"#,
+        created.record,
+    ));
+    assert_eq!(
+        named_outcomes(&grown.outcomes),
+        [
+            (r#"deny[crate="atty"]"#, &Outcome::Unchanged),
+            (r#"deny[crate="atty"].reason"#, &Outcome::Created),
+            (r#"deny[crate="redb"]"#, &Outcome::Unchanged),
+            (r#"deny[crate="redb"].reason"#, &Outcome::Unchanged),
+            (r#"deny[crate="redb"].wrappers"#, &Outcome::Created),
+        ]
+    );
+
+    let dropped = applied(denying(&file, "[]", grown.record));
+    assert_eq!(
+        named_outcomes(&dropped.outcomes),
+        [
+            (r#"deny[crate="atty"]"#, &Outcome::Released),
+            (r#"deny[crate="atty"].reason"#, &Outcome::Removed),
+            (r#"deny[crate="redb"]"#, &Outcome::Released),
+            (r#"deny[crate="redb"].reason"#, &Outcome::Removed),
+            (r#"deny[crate="redb"].wrappers"#, &Outcome::Removed),
+        ]
+    );
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "[[deny]]\ncrate = \"atty\"\nversion = \"1\"\n\n[[deny]]\ncrate = \"redb\"\nversion = \"2\"\n"
+    );
+    assert!(dropped.record.entries.is_empty());
+}
+
+#[test]
+fn ac81_an_adopted_refined_element_goes_whole_and_one_left_unadopted_stays() {
+    let dir = scratch("ac81");
+    let table = r#"[{"crate": "redb", "reason": "one writer"}]"#;
+    for (name, adopts, left) in [
+        ("whole.toml", true, "deny = []\n"),
+        ("fields.toml", false, "[[deny]]\ncrate = \"redb\"\n"),
+    ] {
+        let file = dir.join(name);
+        fs::write(
+            &file,
+            "[[deny]]\ncrate = \"redb\"\nreason = \"one writer\"\n",
+        )
+        .unwrap();
+        let snapshot = meros::read(vec![denying(&file, table, Record::default())]).unwrap();
+        let adopted = meros::adopt(&snapshot, &file, |key, _| {
+            (adopts || key.as_str().ends_with("reason")).then_some(Policy::Enforce)
+        })
+        .unwrap();
+        let kept = applied(denying(&file, table, adopted));
+        assert!(
+            kept.outcomes
+                .values()
+                .all(|outcome| *outcome == Outcome::Unchanged)
+        );
+
+        applied(denying(&file, "[]", kept.record));
+        assert_eq!(String::from_utf8(bytes(&file)).unwrap(), left, "{name}");
+    }
+}
+
+/// The record of the bans in `file` as a schema owning each table whole leaves it.
+fn recorded_whole(file: &std::path::Path, tables: &str) -> Record {
+    let mut target = denying(file, tables, Record::default());
+    target.schema = schema([("deny", Identity::Keyed("crate".to_owned()))]);
+    applied(target).record
+}
+
+#[test]
+fn ac82_a_table_recorded_whole_splits_into_its_fields() {
+    let dir = scratch("ac82");
+    let whole = |file: &std::path::Path| {
+        recorded_whole(
+            file,
+            r#"[{"crate": "redb", "reason": "one writer", "use": "x"}]"#,
+        )
+    };
+
+    let file = dir.join("kept.toml");
+    let split = applied(denying(
+        &file,
+        r#"[{"crate": "redb", "reason": "one writer"}]"#,
+        whole(&file),
+    ));
+    assert_eq!(
+        named_outcomes(&split.outcomes),
+        [
+            (r#"deny[crate="redb"]"#, &Outcome::Unchanged),
+            (r#"deny[crate="redb"].reason"#, &Outcome::Unchanged),
+            (r#"deny[crate="redb"].use"#, &Outcome::Removed),
+        ]
+    );
+    let entries: Vec<&str> = split.record.entries.keys().map(UnitKey::as_str).collect();
+    assert_eq!(
+        entries,
+        [r#"deny[crate="redb"]"#, r#"deny[crate="redb"].reason"#]
+    );
+
+    let file = dir.join("dropped.toml");
+    let dropped = applied(denying(&file, "[]", whole(&file)));
+    assert_eq!(
+        named_outcomes(&dropped.outcomes),
+        [(r#"deny[crate="redb"]"#, &Outcome::Removed)]
+    );
+    assert_eq!(bytes(&file), b"");
+}
+
+#[test]
+fn ac83_the_comments_beside_a_refined_element_stay_with_it() {
+    let file = scratch("ac83").join("a.toml");
+    let declared = |reason: &str, record: Record| {
+        let mut target = denying(&file, "[]", record);
+        target.declaration = noted(
+            "deny",
+            list([map([("crate", text("redb")), ("reason", text(reason))])]),
+            &[
+                (&[Within::Index(0)], Slot::Above, "the store"),
+                (
+                    &[Within::Index(0), Within::Key("crate".to_owned())],
+                    Slot::Trailing,
+                    "pinned",
+                ),
+                (
+                    &[Within::Index(0), Within::Key("reason".to_owned())],
+                    Slot::Above,
+                    "see STORE.md",
+                ),
+            ],
+        );
+        target
+    };
+    let written = |reason: &str| {
+        format!(
+            "# the store\n[[deny]]\ncrate = \"redb\" # pinned\n# see STORE.md\nreason = \"{reason}\"\n"
+        )
+    };
+    let created = applied(declared("one writer", Record::default()));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        written("one writer")
+    );
+    let again = planned(
+        vec![declared("one writer", created.record.clone())],
+        &Force::Off,
+    );
+    assert_eq!(again.documents().count(), 0);
+
+    let changed = applied(declared("locked", created.record));
+    assert_eq!(String::from_utf8(bytes(&file)).unwrap(), written("locked"));
+    applied(denying(&file, "[]", changed.record));
+    assert_eq!(bytes(&file), b"");
+}
+
+#[test]
+fn ac84_a_deleted_refined_element_conflicts_and_a_copied_one_does_too() {
+    let file = scratch("ac84").join("a.toml");
+    let table = r#"[{"crate": "atty"}]"#;
+    let created = applied(denying(&file, table, Record::default()));
+    let atty = key(r#"deny[crate="atty"]"#);
+
+    let written = bytes(&file);
+    fs::write(&file, "").unwrap();
+    let plan = planned(
+        vec![denying(&file, table, created.record.clone())],
+        &Force::Off,
+    );
+    assert_eq!(
+        plan.conflicts().cloned().collect::<Vec<_>>(),
+        [Conflict {
+            unit: atty.clone(),
+            cause: Cause::Value(ValueCause::ForeignDeletion),
+        }]
+    );
+
+    fs::write(
+        &file,
+        [written.as_slice(), b"\n", written.as_slice()].concat(),
+    )
+    .unwrap();
+    let plan = planned(vec![denying(&file, table, created.record)], &Force::On);
+    assert_eq!(
+        plan.conflicts().cloned().collect::<Vec<_>>(),
+        [Conflict {
+            unit: atty,
+            cause: Cause::Duplicate,
+        }]
+    );
+}
+
+#[test]
+fn ac85_an_unrefined_element_is_owned_whole_though_only_its_key_is_declared() {
+    let file = scratch("ac85").join("a.toml");
+    let declared = |record: Record| {
+        let mut target = denying(&file, r#"[{"crate": "atty"}]"#, record);
+        target.schema = schema([("deny", Identity::Keyed("crate".to_owned()))]);
+        target
+    };
+    let created = applied(declared(Record::default()));
+    fs::write(&file, "[[deny]]\ncrate = \"atty\"\nversion = \"1\"\n").unwrap();
+
+    let plan = planned(vec![declared(created.record)], &Force::Off);
+    assert_eq!(
+        plan.conflicts().cloned().collect::<Vec<_>>(),
+        [Conflict {
+            unit: key(r#"deny[crate="atty"]"#),
+            cause: Cause::Value(ValueCause::ForeignEdit),
+        }]
+    );
 }
 
 #[test]
@@ -3043,4 +3344,129 @@ fn ac87_a_set_element_in_a_list_written_twice_still_conflicts() {
             .collect::<Vec<_>>(),
         [Cause::Duplicate]
     );
+}
+
+#[test]
+fn ac88_every_field_of_a_refined_element_is_addressed() {
+    let units = |format, text: &str, schema: &Schema| -> Vec<String> {
+        let units = meros::units(format, text.as_bytes(), schema).unwrap();
+        units
+            .into_iter()
+            .map(|unit| unit.key.as_str().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        units(
+            Format::Toml,
+            "[[deny]]\ncrate = \"redb\"\nreason = \"r\"\nwrappers = [\"a\"]\n",
+            &bans(),
+        ),
+        [
+            r#"deny[crate="redb"]"#,
+            r#"deny[crate="redb"].reason"#,
+            r#"deny[crate="redb"].wrappers"#,
+        ]
+    );
+    let servers = schema([
+        ("servers", Identity::Members),
+        ("servers[]", Identity::Members),
+        ("servers[].args", Identity::Set),
+    ]);
+    assert_eq!(
+        units(
+            Format::Json,
+            r#"{"servers": {"search": {"args": ["-v"], "command": "s"}}}"#,
+            &servers,
+        ),
+        ["servers.search.command", r#"servers.search.args[="-v"]"#,]
+    );
+}
+
+#[test]
+fn ac89_a_table_recorded_whole_and_edited_since_keeps_the_fields_still_as_written() {
+    let dir = scratch("ac89");
+    let table = r#"[{"crate": "redb", "reason": "one writer", "use": "x"}]"#;
+
+    let file = dir.join("grown.toml");
+    let record = recorded_whole(&file, table);
+    let written = String::from_utf8(bytes(&file)).unwrap();
+    fs::write(&file, format!("{written}version = \"1\"\n")).unwrap();
+    let grown = applied(denying(&file, table, record));
+    assert!(
+        grown
+            .outcomes
+            .values()
+            .all(|outcome| *outcome == Outcome::Unchanged)
+    );
+    let entries: Vec<&str> = grown.record.entries.keys().map(UnitKey::as_str).collect();
+    assert_eq!(
+        entries,
+        [
+            r#"deny[crate="redb"]"#,
+            r#"deny[crate="redb"].reason"#,
+            r#"deny[crate="redb"].use"#,
+        ]
+    );
+    applied(denying(&file, "[]", grown.record));
+    assert_eq!(
+        String::from_utf8(bytes(&file)).unwrap(),
+        "[[deny]]\ncrate = \"redb\"\nversion = \"1\"\n"
+    );
+
+    let file = dir.join("edited.toml");
+    let record = recorded_whole(&file, table);
+    let edited = String::from_utf8(bytes(&file)).unwrap();
+    let edited = edited
+        .replace("one writer", "mine")
+        .replace("use = \"x\"\n", "");
+    fs::write(&file, edited).unwrap();
+    let plan = planned(vec![denying(&file, table, record)], &Force::Off);
+    assert_eq!(
+        plan.conflicts().cloned().collect::<Vec<_>>(),
+        [
+            Conflict {
+                unit: key(r#"deny[crate="redb"].reason"#),
+                cause: Cause::Value(ValueCause::ForeignEdit),
+            },
+            Conflict {
+                unit: key(r#"deny[crate="redb"].use"#),
+                cause: Cause::Value(ValueCause::ForeignDeletion),
+            },
+        ]
+    );
+}
+
+#[test]
+fn ac90_an_element_with_no_entry_left_is_the_users() {
+    let dir = scratch("ac90");
+    for (name, table) in [
+        (
+            "fields.toml",
+            r#"[{"crate": "redb", "reason": "one writer"}]"#,
+        ),
+        ("alone.toml", r#"[{"crate": "redb"}]"#),
+    ] {
+        let file = dir.join(name);
+        let mut record = applied(denying(&file, table, Record::default())).record;
+        record.entries.clear();
+        let again = applied(denying(&file, table, record));
+        assert!(
+            again
+                .outcomes
+                .values()
+                .all(|outcome| *outcome == Outcome::Unchanged),
+            "{name}"
+        );
+        assert_eq!(again.record.entries, BTreeMap::new(), "{name}");
+    }
+}
+
+#[test]
+fn ac91_an_element_created_around_its_fields_is_the_tools() {
+    let file = scratch("ac91").join("a.toml");
+    let table = r#"[{"crate": "redb", "reason": "one writer"}]"#;
+    let written = applied(denying(&file, table, Record::default())).record;
+    let mut fields = written.clone();
+    fields.entries.remove(&key(r#"deny[crate="redb"]"#));
+    assert_eq!(applied(denying(&file, table, fields)).record, written);
 }

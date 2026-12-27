@@ -225,7 +225,9 @@ fn a_v0_5_2_record_round_trips_and_plans_as_it_did() {
     assert_eq!(
         outcomes,
         [
+            (r#"repos[id="mypy"]"#, &Outcome::Unchanged),
             (r#"repos[id="mypy"].rev"#, &Outcome::Replaced),
+            (r#"repos[id="ruff"]"#, &Outcome::Unchanged),
             (r#"repos[id="ruff"].args[="--fix]x"]"#, &Outcome::Unchanged),
             (r#"repos[id="ruff"].args[="--quiet"]"#, &Outcome::Removed),
             (r#"repos[id="ruff"].rev"#, &Outcome::Unchanged),

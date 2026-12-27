@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::comment::{Comment, Within, below};
 use crate::error::{DeclarationError, FormatError, UnitKeyError};
 use crate::format::{Document, Format, Step, encodable};
+use crate::locate::identified;
 use crate::path::{Literal, Path, Segment, leads};
 use crate::schema::{Identity, Schema};
 use crate::value::{Value, canonical_hash, canonical_json};
@@ -225,6 +226,9 @@ pub struct Unit {
     pub current: Current,
     /// The desired value, when the unit is declared.
     pub declared: Option<Declared>,
+    /// Whether the unit is an element's identity alone, the element's fields being units of
+    /// their own.
+    pub(crate) identity: bool,
 }
 
 /// What a document holds at a unit's position.
@@ -362,6 +366,7 @@ impl<'a> Walk<'a> {
                     key,
                     current,
                     declared,
+                    identity: false,
                 });
             }
             Entry::Occupied(mut entry) => {
@@ -414,7 +419,7 @@ impl<'a> Walk<'a> {
     /// Whether a `[]` entry refines the container's elements or members.
     fn refined(&self, container: &[Segment]) -> bool {
         self.schema.entries.iter().any(|(path, _)| {
-            path.segments.len() > container.len() + 1
+            path.segments.len() > container.len()
                 && path.segments.starts_with(container)
                 && path.segments[container.len()] == Segment::Any
         })
@@ -422,6 +427,7 @@ impl<'a> Walk<'a> {
 
     fn scope(&mut self, scope: &Scope<'a>, fields: Fields) {
         let containers = self.containers(&scope.schema);
+        self.undeclared(scope, &containers, &fields);
         let mut atomic = Vec::new();
         let mut placed = vec![Vec::new(); containers.len()];
         for (path, declared) in fields {
@@ -453,6 +459,38 @@ impl<'a> Walk<'a> {
         }
         for ((path, identity), declared) in containers.into_iter().zip(placed) {
             self.container(scope, &path, identity, declared);
+        }
+    }
+
+    /// Adds the fields an element or member holds, where every field is a unit, beside its
+    /// identity field, its `containers` and its declared `fields`.
+    fn undeclared(
+        &mut self,
+        scope: &Scope<'a>,
+        containers: &[(Vec<String>, &Identity)],
+        fields: &Fields,
+    ) {
+        let Ok(Value::Map(held)) = scope.held else {
+            return;
+        };
+        if !self.schema.refines_all(&scope.schema) {
+            return;
+        }
+        let identity = scope.address.last().and_then(Segment::field);
+        let paths = containers.iter().map(|(path, _)| path);
+        let known: BTreeSet<&str> = paths
+            .chain(fields.iter().map(|(path, _)| path))
+            .filter_map(|path| path.first().map(String::as_str))
+            .chain(identity)
+            .collect();
+        for (name, value) in held {
+            if !known.contains(name.as_str()) {
+                self.steps.push(Step::Key(name.clone()));
+                let duplicated = scope.duplicated || self.duplicated();
+                self.steps.pop();
+                let address = extend(&scope.address, std::slice::from_ref(name));
+                self.add(address, Current::Present(value.clone()), None, duplicated);
+            }
         }
     }
 
@@ -691,30 +729,95 @@ impl<'a> Walk<'a> {
                 self.add(address, current, declared, duplicated);
                 continue;
             }
-            let mut fields = declared.map_or_else(Vec::new, |declared| {
-                self.fields(
-                    &address,
+            self.refine(
+                container,
+                field,
+                KeyedElement {
+                    address,
+                    copies,
                     declared,
-                    Some(field),
-                    &Identity::Keyed(field.to_owned()),
-                )
-            });
-            let mut element = Scope {
-                schema: extend_any(&container.schema),
-                address,
-                held: Err(absent(&container.held)),
+                },
                 duplicated,
-            };
-            if copies.is_empty() {
-                self.scope(&element, fields);
-                continue;
-            }
-            for (index, value) in copies {
-                element.held = Ok(value);
-                self.steps.push(Step::Index(index));
-                self.scope(&element, std::mem::take(&mut fields));
-                self.steps.pop();
-            }
+            );
+        }
+    }
+
+    /// Adds the units of one element whose fields are units of their own.
+    fn refine(
+        &mut self,
+        container: &Scope<'a>,
+        field: &str,
+        element: KeyedElement<'a>,
+        duplicated: bool,
+    ) {
+        let KeyedElement {
+            address,
+            copies,
+            declared,
+        } = element;
+        self.identity(
+            &address,
+            copies.is_empty().then(|| absent(&container.held)),
+            declared.as_ref(),
+            duplicated,
+        );
+        let mut fields = declared.map_or_else(Vec::new, |declared| {
+            self.fields(
+                &address,
+                declared,
+                Some(field),
+                &Identity::Keyed(field.to_owned()),
+            )
+        });
+        let mut element = Scope {
+            schema: extend_any(&container.schema),
+            address,
+            held: Err(absent(&container.held)),
+            duplicated,
+        };
+        if copies.is_empty() {
+            self.scope(&element, fields);
+            return;
+        }
+        for (index, value) in copies {
+            element.held = Ok(value);
+            self.steps.push(Step::Index(index));
+            self.scope(&element, std::mem::take(&mut fields));
+            self.steps.pop();
+        }
+    }
+
+    /// Adds the unit of a refined element itself: its identity field alone, with the comments
+    /// beside the element and that field, unless the element is `missing`.
+    fn identity(
+        &mut self,
+        address: &[Segment],
+        missing: Option<Current>,
+        declared: Option<&Declared>,
+        duplicated: bool,
+    ) {
+        let Some(Segment::Select { field, literal }) = address.last() else {
+            return;
+        };
+        let value = identified(field, literal);
+        let beside_it = |comment: &&Comment| beside(comment, field);
+        let declared = declared.map(|declared| Declared {
+            value: value.clone(),
+            policy: declared.policy.clone(),
+            comments: declared
+                .comments
+                .iter()
+                .filter(beside_it)
+                .cloned()
+                .collect(),
+        });
+        let current = missing.unwrap_or(Current::Present(value));
+        self.add(address.to_vec(), current, declared, duplicated);
+        let key = UnitKey::of(&Path {
+            segments: address.to_vec(),
+        });
+        if let Some(unit) = self.units.get_mut(&key) {
+            unit.identity = true;
         }
     }
 
@@ -882,6 +985,15 @@ impl<'a> Walk<'a> {
                 (vec![name], declared)
             })
             .collect()
+    }
+}
+
+/// Whether a comment in an element sits beside the element or its identity field `field`.
+pub(crate) fn beside(comment: &Comment, field: &str) -> bool {
+    match comment.within.first() {
+        None => true,
+        Some(Within::Key(name)) => name == field,
+        Some(Within::Index(_)) => false,
     }
 }
 
@@ -1221,6 +1333,17 @@ mod tests {
                 Format::Toml,
             ),
             BTreeMap::from([
+                (
+                    r#"repos[id="ruff"]"#.to_owned(),
+                    (
+                        Current::Present(map([("id", text("ruff"))])),
+                        Some(enforce(map([("id", text("ruff"))])))
+                    ),
+                ),
+                (
+                    r#"repos[id="mypy"]"#.to_owned(),
+                    (Current::Present(map([("id", text("mypy"))])), None),
+                ),
                 (
                     r#"repos[id="ruff"].rev"#.to_owned(),
                     (Current::Present(text("v0")), Some(enforce(text("v1")))),

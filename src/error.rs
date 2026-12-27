@@ -57,8 +57,8 @@ pub enum SchemaError {
         /// The `Members` container.
         path: Path,
     },
-    /// A schema entry ends in `[]`, but a refined element takes no identity of its own.
-    #[error("schema entry {path} names a refined element, which takes no identity of its own")]
+    /// A schema entry ends in `[]`, but a refined element takes no identity but `Members`.
+    #[error("schema entry {path} names a refined element, which takes no identity but Members")]
     RefinedElement {
         /// The schema entry ending in `[]`.
         path: Path,

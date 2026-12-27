@@ -26,11 +26,12 @@ enum Kind {
     Set,
     Keyed,
     Refined,
+    Named,
     Members,
     Nested,
 }
 
-const KINDS: [Kind; 9] = [
+const KINDS: [Kind; 10] = [
     Kind::Scalar,
     Kind::List,
     Kind::Tables,
@@ -38,6 +39,7 @@ const KINDS: [Kind; 9] = [
     Kind::Set,
     Kind::Keyed,
     Kind::Refined,
+    Kind::Named,
     Kind::Members,
     Kind::Nested,
 ];
@@ -57,7 +59,7 @@ impl Kind {
             Self::Scalar | Self::List | Self::Tables | Self::Map => schema(&[]),
             Self::Set => schema(&[("p.x", Identity::Set)]),
             Self::Keyed => schema(&[("p.x", id())]),
-            Self::Refined => schema(&[("p.x", id()), ("p.x[].args", Identity::Set)]),
+            Self::Refined | Self::Named => schema(&[("p.x", id()), ("p.x[].args", Identity::Set)]),
             Self::Members => schema(&[("p.x", Identity::Members)]),
             Self::Nested => schema(&[("p.x", Identity::Members), ("p.x.a", Identity::Members)]),
         }
@@ -77,6 +79,8 @@ impl Kind {
                 { "id": "a", "n": 1, "args": ["u", "w"] },
                 { "id": "c", "n": 3, "args": ["u"] },
             ]),
+            (Self::Named, Version::Earlier) => json!([{ "id": "a" }, { "id": "b" }]),
+            (Self::Named, Version::Later) => json!([{ "id": "a" }, { "id": "c" }]),
             (Self::Map | Self::Members | Self::Nested, Version::Earlier) => {
                 json!({ "a": { "k": 1, "l": 2 }, "b": 2 })
             }
