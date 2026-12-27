@@ -1,31 +1,30 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Document, Edit, Remark, Step};
+use super::{Document, Note, Placed, Remark, Step, Write};
 use crate::comment::Slot;
 use crate::locate::value_at;
 use crate::value::Value;
 
-/// Each edit's `at` is a position in the document as the edits before it leave it.
-pub(super) fn replace(read: &Document, at: &[Step], value: &Value) -> Option<Vec<Edit>> {
-    let mut edits = Vec::new();
-    merge(read, at, value_at(&read.value, at)?, value, &mut edits);
-    Some(edits)
+pub(super) fn replace(read: &Document, at: &[Step], value: &Value) -> Option<Vec<Write>> {
+    let mut writes = Vec::new();
+    merge(read, at, value_at(&read.value, at)?, value, &mut writes);
+    Some(writes)
 }
 
-fn merge(read: &Document, at: &[Step], held: &Value, value: &Value, edits: &mut Vec<Edit>) {
+fn merge(read: &Document, at: &[Step], held: &Value, value: &Value, writes: &mut Vec<Write>) {
     match (held, value) {
         _ if held == value => {}
         (Value::Map(held), Value::Map(members))
             if (at.is_empty() || !members.is_empty()) && !repeats_a_key(read, at) =>
         {
-            merge_members(read, at, held, members, edits);
+            merge_members(read, at, held, members, writes);
         }
         (Value::List(held), Value::List(elements))
             if !elements.is_empty() && !repeats_a_key(read, at) =>
         {
-            merge_elements(read, at, held, elements, edits);
+            merge_elements(read, at, held, elements, writes);
         }
-        _ => put(read, at, value.clone(), edits),
+        _ => put(read, at, value.clone(), writes),
     }
 }
 
@@ -39,20 +38,20 @@ fn merge_members(
     at: &[Step],
     held: &BTreeMap<String, Value>,
     members: &BTreeMap<String, Value>,
-    edits: &mut Vec<Edit>,
+    writes: &mut Vec<Write>,
 ) {
     for (key, member) in members {
         let at = below(at, Step::Key(key.clone()));
         match held.get(key) {
-            Some(held) => merge(read, &at, held, member, edits),
-            None => edits.push(Edit::Create {
+            Some(held) => merge(read, &at, held, member, writes),
+            None => writes.push(Write::Insert(Placed {
                 at,
                 value: member.clone(),
-            }),
+            })),
         }
     }
     for key in held.keys().filter(|key| !members.contains_key(*key)) {
-        take(read, below(at, Step::Key(key.clone())), edits);
+        take(read, below(at, Step::Key(key.clone())), writes);
     }
 }
 
@@ -61,7 +60,7 @@ fn merge_elements(
     at: &[Step],
     held: &[Value],
     elements: &[Value],
-    edits: &mut Vec<Edit>,
+    writes: &mut Vec<Write>,
 ) {
     let Matches { kept, moved } = Matches::between(held, elements);
     for (element, from) in elements.iter().zip(&kept) {
@@ -71,7 +70,7 @@ fn merge_elements(
                 &below(at, Step::Index(from)),
                 &held[from],
                 element,
-                edits,
+                writes,
             );
         }
     }
@@ -79,10 +78,10 @@ fn merge_elements(
     for from in (0..held.len()).rev().filter(|from| !staying.contains(from)) {
         let at = below(at, Step::Index(from));
         if moved.contains(&Some(from)) {
-            edits.extend(read.remarks(&at).filter_map(|remark| remark.taken(&at)));
-            edits.push(Edit::Remove { at });
+            writes.extend(read.remarks(&at).filter_map(|remark| remark.taken(&at)));
+            writes.push(Write::Remove(at));
         } else {
-            take(read, at, edits);
+            take(read, at, writes);
         }
     }
     for (index, element) in elements.iter().enumerate() {
@@ -90,36 +89,38 @@ fn merge_elements(
             continue;
         }
         let place = below(at, Step::Index(index));
-        edits.push(Edit::Create {
+        writes.push(Write::Insert(Placed {
             at: place.clone(),
             value: element.clone(),
-        });
+        }));
         if let Some(from) = moved[index] {
             let from = below(at, Step::Index(from));
-            edits.extend(read.remarks(&from).map(|remark| remark.put(&place)));
+            writes.extend(read.remarks(&from).map(|remark| remark.put(&place)));
         }
     }
 }
 
-fn put(read: &Document, at: &[Step], value: Value, edits: &mut Vec<Edit>) {
+fn put(read: &Document, at: &[Step], value: Value, writes: &mut Vec<Write>) {
     let inside: Vec<Remark<'_>> = read.remarks(at).filter(Remark::is_inside).collect();
-    edits.extend(inside.iter().filter_map(|remark| remark.taken(at)));
-    edits.push(Edit::Replace {
+    writes.extend(inside.iter().filter_map(|remark| remark.taken(at)));
+    writes.push(Write::Set(Placed {
         at: at.to_vec(),
         value,
-    });
-    edits.extend(inside.iter().map(|remark| Edit::Carry {
-        at: at.to_vec(),
-        slot: Slot::Above,
-        text: remark.text.to_owned(),
+    }));
+    writes.extend(inside.iter().map(|remark| {
+        Write::Carry(Note {
+            at: at.to_vec(),
+            slot: Slot::Above,
+            text: remark.text.to_owned(),
+        })
     }));
 }
 
-fn take(read: &Document, at: Vec<Step>, edits: &mut Vec<Edit>) {
+fn take(read: &Document, at: Vec<Step>, writes: &mut Vec<Write>) {
     if read.remarks(&at).any(|remark| remark.is_inside()) {
-        put(read, &at, Value::Map(BTreeMap::new()), edits);
+        put(read, &at, Value::Map(BTreeMap::new()), writes);
     }
-    edits.push(Edit::Remove { at });
+    writes.push(Write::Remove(at));
 }
 
 fn below(at: &[Step], step: Step) -> Vec<Step> {

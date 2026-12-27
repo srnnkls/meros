@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::comment::{Comment, Slot, Within};
 use crate::error::PlanError;
-use crate::format::{self, Document, Edit, Format, Notes, Step};
+use crate::format::{self, Changes, Document, Format, Notes, Placed, Step};
 use crate::ledger::{Ledger, Loss, Lost, by_parts, copied, names};
 use crate::locate::{
     Located, empty, identified, in_list, insert, locate, positions, value_at, within,
@@ -237,32 +237,27 @@ fn plan_target(read: &TargetSnapshot, force: &Force) -> Result<TargetPlan, PlanE
     let mut planner = Planner::new(document, bytes, target.format, forcing, &recorded, &units);
     planner.plan();
 
-    let mut edits = planner.edits();
+    let mut changes = planner.changes();
     if planner.candidates.iter().any(|candidate| candidate.fresh) {
-        let values: Vec<Edit> = edits
-            .iter()
-            .filter(|edit| {
-                matches!(
-                    edit,
-                    Edit::Replace { .. } | Edit::Create { .. } | Edit::Remove { .. }
-                )
-            })
-            .cloned()
-            .collect();
+        let values = Changes {
+            uncomments: Vec::new(),
+            comments: Vec::new(),
+            ..changes.clone()
+        };
         if let Some(valued) = format::edit(target.format, bytes, &values)
             .ok()
             .and_then(|valued| format::parse(target.format, &valued).ok())
             && planner.leave_held(&valued)
         {
-            edits = planner.edits();
+            changes = planner.changes();
         }
     }
-    let (write, verification) = if edits.is_empty() {
+    let (write, verification) = if changes == Changes::default() {
         planner.own_comments(document);
         (None, Verification::Verified)
     } else {
         let written =
-            format::edit(target.format, bytes, &edits).map_err(|source| PlanError::Edit {
+            format::edit(target.format, bytes, &changes).map_err(|source| PlanError::Edit {
                 file: target.file.clone(),
                 source,
             })?;
@@ -272,7 +267,7 @@ fn plan_target(read: &TargetSnapshot, force: &Force) -> Result<TargetPlan, PlanE
         }
         let verified = !planner.unresolved
             && parsed.is_some_and(|parsed| {
-                expected(&document.value, &edits)
+                expected(&document.value, &changes)
                     .is_some_and(|expected| same(&expected, &parsed.value, target.format))
             });
         let verification = if verified {
@@ -593,9 +588,10 @@ struct Planner<'a> {
     comments: BTreeMap<UnitKey, Vec<Comment>>,
     /// The declared comments that the plan owns where the written document holds them.
     candidates: Vec<Candidate>,
-    comment_edits: Vec<Edit>,
+    uncomments: Vec<format::Note>,
+    new_comments: Vec<format::Note>,
     kept: Kept,
-    replaces: Vec<(Vec<Step>, Value)>,
+    replaces: Vec<Placed>,
     /// The containers built where a value of the tool's of another kind stands.
     rebuilt: BTreeMap<Vec<Step>, Value>,
     creates: Vec<NewElement>,
@@ -641,7 +637,8 @@ impl<'a> Planner<'a> {
             entries: BTreeMap::new(),
             comments: BTreeMap::new(),
             candidates: Vec::new(),
-            comment_edits: Vec::new(),
+            uncomments: Vec::new(),
+            new_comments: Vec::new(),
             kept: Kept::default(),
             replaces: Vec::new(),
             rebuilt: BTreeMap::new(),
@@ -842,7 +839,10 @@ impl<'a> Planner<'a> {
     ) -> Option<Vec<Step>> {
         match located {
             Located::Present(at, _) => {
-                self.replaces.push((at.clone(), value));
+                self.replaces.push(Placed {
+                    at: at.clone(),
+                    value,
+                });
                 Some(at)
             }
             Located::Missing { steps, found, .. } if misfit => {
@@ -900,12 +900,11 @@ impl<'a> Planner<'a> {
                 && !self.kept.identities.contains(&note.at)
                 && holds(&self.document.notes, &note.at, note.comment)
         });
-        self.comment_edits
-            .extend(orphaned.map(|note| Edit::Uncomment {
-                at: note.at.clone(),
-                slot: note.comment.slot,
-                text: note.comment.text.clone(),
-            }));
+        self.uncomments.extend(orphaned.map(|note| format::Note {
+            at: note.at.clone(),
+            slot: note.comment.slot,
+            text: note.comment.text.clone(),
+        }));
     }
 
     /// The outermost positions in the tool's value at `at` that nothing keeps.
@@ -1044,7 +1043,7 @@ impl<'a> Planner<'a> {
                     withheld.push(comment.clone());
                 }
             } else if rewritten || !declared.contains(comment) {
-                self.comment_edits.push(Edit::Uncomment {
+                self.uncomments.push(format::Note {
                     at: steps(read.unwrap_or_default(), &comment.within),
                     slot: comment.slot,
                     text: comment.text.clone(),
@@ -1059,8 +1058,8 @@ impl<'a> Planner<'a> {
             let kept = held(comment) && (!rewritten || !mine);
             let mut edit = None;
             if let (false, Some(at)) = (kept, placed) {
-                edit = Some(self.comment_edits.len());
-                self.comment_edits.push(Edit::Comment {
+                edit = Some(self.new_comments.len());
+                self.new_comments.push(format::Note {
                     at: steps(at, &comment.within),
                     slot: comment.slot,
                     text: comment.text.clone(),
@@ -1229,7 +1228,7 @@ impl<'a> Planner<'a> {
         let mut edits: Vec<usize> = held.iter().filter_map(|candidate| candidate.edit).collect();
         edits.sort_unstable();
         for index in edits.into_iter().rev() {
-            self.comment_edits.remove(index);
+            self.new_comments.remove(index);
         }
         !held.is_empty()
     }
@@ -1249,23 +1248,22 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn edits(&self) -> Vec<Edit> {
-        let replaces = self.replaces.iter().map(|(at, value)| (at, value));
-        let creates = self.creates.iter().map(|create| Edit::Create {
+    fn changes(&self) -> Changes {
+        let rebuilt = self.rebuilt.iter().map(|(at, value)| Placed {
+            at: at.clone(),
+            value: value.clone(),
+        });
+        let creates = self.creates.iter().map(|create| Placed {
             at: create.at.clone(),
             value: create.value.clone(),
         });
-        let removals = self.removals.iter().cloned();
-        replaces
-            .chain(&self.rebuilt)
-            .map(|(at, value)| Edit::Replace {
-                at: at.clone(),
-                value: value.clone(),
-            })
-            .chain(creates)
-            .chain(self.comment_edits.iter().cloned())
-            .chain(removals.map(|at| Edit::Remove { at }))
-            .collect()
+        Changes {
+            uncomments: self.uncomments.clone(),
+            replaces: self.replaces.iter().cloned().chain(rebuilt).collect(),
+            creates: creates.collect(),
+            comments: self.new_comments.clone(),
+            removals: self.removals.iter().cloned().collect(),
+        }
     }
 }
 
@@ -1470,38 +1468,33 @@ fn key_step(segment: &Segment) -> Option<Step> {
     }
 }
 
-/// The document `edits` should produce, applied in `format::edit`'s order.
-fn expected(read: &Value, edits: &[Edit]) -> Option<Value> {
+/// The document `changes` should produce, applied in `format::edit`'s order.
+fn expected(read: &Value, changes: &Changes) -> Option<Value> {
     let mut document = read.clone();
-    for edit in format::ordered(edits) {
-        match edit {
-            Edit::Replace { at, value } => {
-                let (last, parent) = at.split_last()?;
-                *child(slot(&mut document, parent)?, last)? = value.clone();
+    for Placed { at, value } in &changes.replaces {
+        let (last, parent) = at.split_last()?;
+        *child(slot(&mut document, parent)?, last)? = value.clone();
+    }
+    for Placed { at, value } in &changes.creates {
+        let (last, parent) = at.split_last()?;
+        match (last, slot_creating(&mut document, parent, last)?) {
+            (Step::Key(key), Value::Map(members)) => {
+                members.insert(key.clone(), value.clone());
             }
-            Edit::Create { at, value } => {
-                let (last, parent) = at.split_last()?;
-                match (last, slot_creating(&mut document, parent, last)?) {
-                    (Step::Key(key), Value::Map(members)) => {
-                        members.insert(key.clone(), value.clone());
-                    }
-                    (Step::Index(_), Value::List(elements)) => elements.push(value.clone()),
-                    _ => return None,
-                }
+            (Step::Index(_), Value::List(elements)) => elements.push(value.clone()),
+            _ => return None,
+        }
+    }
+    for at in changes.removals.iter().rev() {
+        let (last, parent) = at.split_last()?;
+        match (last, slot(&mut document, parent)?) {
+            (Step::Key(key), Value::Map(members)) => {
+                members.remove(key)?;
             }
-            Edit::Remove { at } => {
-                let (last, parent) = at.split_last()?;
-                match (last, slot(&mut document, parent)?) {
-                    (Step::Key(key), Value::Map(members)) => {
-                        members.remove(key)?;
-                    }
-                    (Step::Index(index), Value::List(elements)) if *index < elements.len() => {
-                        elements.remove(*index);
-                    }
-                    _ => return None,
-                }
+            (Step::Index(index), Value::List(elements)) if *index < elements.len() => {
+                elements.remove(*index);
             }
-            Edit::Uncomment { .. } | Edit::Comment { .. } | Edit::Carry { .. } => {}
+            _ => return None,
         }
     }
     Some(document)

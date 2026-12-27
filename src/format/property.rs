@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use super::{Document, Edit, Format, Notes, Step, edit, parse};
+use super::{Changes, Document, Format, Notes, Step, edit, parse};
 use crate::comment::Slot;
 use crate::locate::value_at;
 use crate::value::Value;
@@ -322,29 +322,21 @@ fn replacing_any_value_by_another_writes_it_and_keeps_every_comment() {
         let Value::Map(members) = &held else {
             unreachable!()
         };
-        let creates: Vec<Edit> = members
-            .iter()
-            .map(|(key, member)| Edit::Create {
-                at: vec![Step::Key(key.clone())],
-                value: member.clone(),
-            })
-            .collect();
-        let comments: Vec<Edit> = positions(&held, &[])
-            .into_iter()
-            .skip(1)
-            .enumerate()
-            .filter_map(|(number, at)| {
-                let slot = *[Slot::Above, Slot::Trailing].get(dice.roll(6))?;
-                let text = format!("c{number}");
-                Some(Edit::Comment { at, slot, text })
-            })
-            .collect();
+        let mut filled = Changes::default();
+        for (key, member) in members {
+            filled = filled.create(vec![Step::Key(key.clone())], member.clone());
+        }
+        for (number, at) in positions(&held, &[]).into_iter().skip(1).enumerate() {
+            if let Some(slot) = [Slot::Above, Slot::Trailing].get(dice.roll(6)) {
+                filled = filled.comment(at, *slot, &format!("c{number}"));
+            }
+        }
         let value = match dice.changed(&held) {
             Value::Map(members) => Value::Map(members),
             _ => held.clone(),
         };
         for format in FORMATS {
-            let source = edit(format, b"", &[creates.clone(), comments.clone()].concat());
+            let source = edit(format, b"", &filled);
             let hand = Hand {
                 dice: &mut dice,
                 format,
@@ -370,12 +362,10 @@ fn check_one_line(format: Format, source: &[u8], held: &Value, dice: &mut Dice) 
         .into_iter()
         .filter(|at| value_at(held, at).is_some_and(on_line))
         .collect();
-    let replace = Edit::Replace {
-        at: scalars[dice.roll(scalars.len())].clone(),
-        value: Value::Float(1.5),
-    };
+    let replace =
+        Changes::default().replace(scalars[dice.roll(scalars.len())].clone(), Value::Float(1.5));
     let before = String::from_utf8(source.to_vec()).unwrap();
-    let after = String::from_utf8(edit(format, source, &[replace]).unwrap()).unwrap();
+    let after = String::from_utf8(edit(format, source, &replace).unwrap()).unwrap();
     let lines = |text: &'_ str| text.trim_end().split('\n').map(str::to_owned).collect();
     let (old, new): (Vec<String>, Vec<String>) = (lines(&before), lines(&after));
     let changed = old.iter().zip(&new).filter(|(old, new)| old != new).count();
@@ -388,11 +378,8 @@ fn check(format: Format, source: &[u8], held: &Value, value: &Value, round: usiz
     let read =
         parse(format, source).unwrap_or_else(|error| panic!("{round} {format:?} {error}\n{text}"));
     assert_eq!(read.value, *held, "{round} {format:?}\n{text}");
-    let replace = Edit::Replace {
-        at: Vec::new(),
-        value: value.clone(),
-    };
-    let written = edit(format, source, &[replace])
+    let replace = Changes::default().replace(Vec::new(), value.clone());
+    let written = edit(format, source, &replace)
         .unwrap_or_else(|error| panic!("{round} {format:?} {error}\n{text}\n{value:?}"));
     let after = String::from_utf8(written.clone()).unwrap();
     let shown = format!("{round} {format:?}\n{text}\n---\n{after}\n{value:?}");
@@ -480,11 +467,8 @@ t:
 ",
         ),
     ] {
-        let replace = Edit::Replace {
-            at: Vec::new(),
-            value: value.clone(),
-        };
-        let written = edit(format, source.as_bytes(), &[replace]).unwrap();
+        let replace = Changes::default().replace(Vec::new(), value.clone());
+        let written = edit(format, source.as_bytes(), &replace).unwrap();
         let read = parse(format, &written).unwrap();
         let written = String::from_utf8(written).unwrap();
         assert_eq!(read.value, value, "{written}");

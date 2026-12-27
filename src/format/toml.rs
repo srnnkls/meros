@@ -5,7 +5,7 @@ use toml_edit::{
     Array, ArrayOfTables, Decor, DocumentMut, InlineTable, Item, Key, RawString, Table, TableLike,
 };
 
-use super::{Document, Edit, Notes, Step, body, places};
+use super::{Document, Note, Notes, Placed, Step, Write, body, places};
 use crate::comment::Slot;
 use crate::error::FormatError;
 use crate::value::{Datetime, Value};
@@ -27,13 +27,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Document, FormatError> {
     })
 }
 
-pub(crate) fn edit<'a>(
-    bytes: &[u8],
-    edits: impl IntoIterator<Item = &'a Edit>,
-) -> Result<Vec<u8>, FormatError> {
+pub(super) fn write(bytes: &[u8], writes: &[Write]) -> Result<Vec<u8>, FormatError> {
     let mut document = document(bytes)?;
-    for edit in edits {
-        apply(&mut document, edit).ok_or(FormatError::UnfitEdit)?;
+    for write in writes {
+        apply(&mut document, write).ok_or(FormatError::UnfitEdit)?;
     }
     Ok(document.to_string().into_bytes())
 }
@@ -251,23 +248,23 @@ fn commented_raw(raw: &RawString) -> bool {
     raw.as_str().is_some_and(|text| text.contains('#'))
 }
 
-fn apply(document: &mut DocumentMut, edit: &Edit) -> Option<()> {
-    match edit {
-        Edit::Replace { at, value } => replace(document.as_item_mut(), at, value),
-        Edit::Create { at, value } => create(document.as_item_mut(), at, value),
-        Edit::Remove { at } => remove(document, at),
-        Edit::Uncomment { at, slot, text } => {
+fn apply(document: &mut DocumentMut, write: &Write) -> Option<()> {
+    match write {
+        Write::Set(Placed { at, value }) => replace(document.as_item_mut(), at, value),
+        Write::Insert(Placed { at, value }) => create(document.as_item_mut(), at, value),
+        Write::Remove(at) => remove(document, at),
+        Write::Uncomment(Note { at, slot, text }) => {
             rewrite(document, at, *slot, |held| match slot {
                 Slot::Above => take_above(held, text),
                 Slot::Trailing => take_trailing(held, text),
             })?;
             Some(())
         }
-        Edit::Comment { at, slot, text } => {
+        Write::Comment(Note { at, slot, text }) => {
             comment(document, at, *slot, text)?;
             Some(())
         }
-        Edit::Carry { at, slot, text } => {
+        Write::Carry(Note { at, slot, text }) => {
             places(at, *slot).any(|(at, slot)| comment(document, at, slot, text) == Some(true));
             Some(())
         }
@@ -1093,10 +1090,10 @@ fn text(raw: Option<&RawString>) -> &str {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{edit, parse};
+    use super::parse;
     use crate::comment::Slot;
     use crate::error::FormatError;
-    use crate::format::{self, Edit, Format, Notes, Step};
+    use crate::format::{self, Changes, Format, Notes, Step};
     use crate::value::{Datetime, Value};
 
     fn at(keys: &[&str]) -> Vec<Step> {
@@ -1122,8 +1119,8 @@ mod tests {
         Value::Datetime(Datetime::parse(text).unwrap())
     }
 
-    fn edited(source: &str, edits: &[Edit]) -> String {
-        String::from_utf8(format::edit(Format::Toml, source.as_bytes(), edits).unwrap()).unwrap()
+    fn edited(source: &str, changes: &Changes) -> String {
+        String::from_utf8(format::edit(Format::Toml, source.as_bytes(), changes).unwrap()).unwrap()
     }
 
     #[test]
@@ -1152,35 +1149,27 @@ mod tests {
 
     #[test]
     fn edit_takes_out_and_puts_in_comments_beside_values() {
-        let comment = |at: Vec<Step>, slot, text: &str| Edit::Comment {
-            at,
-            slot,
-            text: text.to_owned(),
-        };
-        let uncomment = |at: Vec<Step>, slot, text: &str| Edit::Uncomment {
-            at,
-            slot,
-            text: text.to_owned(),
-        };
         let element = |index| [at(&["run"]), vec![Step::Index(index)]].concat();
         assert_eq!(
             edited(
                 "# mine\nname = \"x\" # v1\nrun = [\n  \"a\",\n  \"b\",\n]\n\n[lints]\nrust = 1\n",
-                &[
-                    uncomment(at(&["name"]), Slot::Trailing, "v1"),
-                    comment(at(&["name"]), Slot::Trailing, "v2"),
-                    comment(at(&["name"]), Slot::Above, "the name"),
-                    comment(element(0), Slot::Trailing, "pin"),
-                    comment(element(1), Slot::Above, "second"),
-                    comment(element(1), Slot::Trailing, "last"),
-                    comment(at(&["lints"]), Slot::Trailing, "all"),
-                ],
+                &Changes::default()
+                    .uncomment(at(&["name"]), Slot::Trailing, "v1")
+                    .comment(at(&["name"]), Slot::Trailing, "v2")
+                    .comment(at(&["name"]), Slot::Above, "the name")
+                    .comment(element(0), Slot::Trailing, "pin")
+                    .comment(element(1), Slot::Above, "second")
+                    .comment(element(1), Slot::Trailing, "last")
+                    .comment(at(&["lints"]), Slot::Trailing, "all"),
             ),
             "# mine\n# the name\nname = \"x\" # v2\nrun = [\n  \"a\", # pin\n  # second\n  \"b\", # last\n]\n\n[lints] # all\nrust = 1\n",
         );
         let inline = "run = [\"a\", \"b\"]\n";
         assert_eq!(
-            edited(inline, &[comment(element(0), Slot::Trailing, "no room")]),
+            edited(
+                inline,
+                &Changes::default().comment(element(0), Slot::Trailing, "no room")
+            ),
             inline,
         );
     }
@@ -1189,14 +1178,14 @@ mod tests {
     fn edit_replacing_a_table_or_list_keeps_the_comments_inside_it() {
         let table = edited(
             "[lints.rust]\n# never\nunsafe_code = \"forbid\" # see SECURITY.md\n# legacy\nold = \"warn\"\nkeep = 1\n",
-            &[Edit::Replace {
-                at: at(&["lints", "rust"]),
-                value: map([
+            &Changes::default().replace(
+                at(&["lints", "rust"]),
+                map([
                     ("unsafe_code", text("deny")),
                     ("keep", Value::Integer(1)),
                     ("new", text("warn")),
                 ]),
-            }],
+            ),
         );
         assert_eq!(
             table,
@@ -1204,10 +1193,10 @@ mod tests {
         );
         let list = edited(
             "run = [\n  \"a\", # pin\n  \"b\",\n]\n",
-            &[Edit::Replace {
-                at: at(&["run"]),
-                value: Value::List(vec![text("c"), text("b"), text("d")]),
-            }],
+            &Changes::default().replace(
+                at(&["run"]),
+                Value::List(vec![text("c"), text("b"), text("d")]),
+            ),
         );
         assert_eq!(list, "run = [\n  \"c\", # pin\n  \"b\",\n  \"d\",\n]\n");
     }
@@ -1297,18 +1286,10 @@ only = "x"
         assert_eq!(
             edited(
                 source,
-                &[
-                    Edit::Replace {
-                        at: at(&["tool", "owner"]),
-                        value: text("you"),
-                    },
-                    Edit::Remove {
-                        at: at(&["tool", "gone"]),
-                    },
-                    Edit::Remove {
-                        at: at(&["keep", "only"]),
-                    },
-                ],
+                &Changes::default()
+                    .replace(at(&["tool", "owner"]), text("you"))
+                    .remove(at(&["tool", "gone"]))
+                    .remove(at(&["keep", "only"])),
             ),
             r#"# top
 [tool]
@@ -1336,20 +1317,10 @@ y = 2
         assert_eq!(
             edited(
                 source,
-                &[
-                    Edit::Create {
-                        at: at(&["a", "z"]),
-                        value: Value::Integer(3),
-                    },
-                    Edit::Create {
-                        at: at(&["a", "inline", "q"]),
-                        value: Value::Integer(2),
-                    },
-                    Edit::Create {
-                        at: at(&["c", "w"]),
-                        value: text("v"),
-                    },
-                ],
+                &Changes::default()
+                    .create(at(&["a", "z"]), Value::Integer(3))
+                    .create(at(&["a", "inline", "q"]), Value::Integer(2))
+                    .create(at(&["c", "w"]), text("v")),
             ),
             r#"[a]
   x = 1
@@ -1364,22 +1335,14 @@ w = "v"
 "#,
         );
 
-        let created = edit(
-            b"",
-            &[
-                Edit::Create {
-                    at: at(&["top"]),
-                    value: Value::Integer(1),
-                },
-                Edit::Create {
-                    at: at(&["tool", "owner"]),
-                    value: text("you"),
-                },
-            ],
-        )
-        .unwrap();
+        let created = edited(
+            "",
+            &Changes::default()
+                .create(at(&["top"]), Value::Integer(1))
+                .create(at(&["tool", "owner"]), text("you")),
+        );
         assert_eq!(
-            parse(&created).unwrap().value,
+            parse(created.as_bytes()).unwrap().value,
             map([
                 ("top", Value::Integer(1)),
                 ("tool", map([("owner", text("you"))])),
@@ -1398,16 +1361,9 @@ w = "v"
         assert_eq!(
             edited(
                 "",
-                &[
-                    Edit::Create {
-                        at: args,
-                        value: text("a"),
-                    },
-                    Edit::Create {
-                        at: repos,
-                        value: map([("id", text("ruff"))]),
-                    },
-                ],
+                &Changes::default()
+                    .create(args, text("a"))
+                    .create(repos, map([("id", text("ruff"))])),
             ),
             r#"[tool]
 args = ["a"]
@@ -1424,18 +1380,9 @@ id = "ruff"
             Step::Index(0),
         ];
         assert_eq!(
-            parse(
-                edited(
-                    "",
-                    &[Edit::Create {
-                        at: nested,
-                        value: text("--fix")
-                    }]
-                )
-                .as_bytes()
-            )
-            .unwrap()
-            .value,
+            parse(edited("", &Changes::default().create(nested, text("--fix"))).as_bytes())
+                .unwrap()
+                .value,
             map([(
                 "repos",
                 Value::List(vec![map([("args", Value::List(vec![text("--fix")]))])]),
@@ -1452,10 +1399,7 @@ id = "ruff"
                 format::edit(
                     Format::Toml,
                     b"list = [1]\n",
-                    &[Edit::Create {
-                        at: unfit,
-                        value: Value::Integer(2),
-                    }],
+                    &Changes::default().create(unfit, Value::Integer(2)),
                 ),
                 Err(FormatError::UnfitEdit),
             );
@@ -1474,10 +1418,10 @@ name = "a"
         assert_eq!(
             edited(
                 source,
-                &[Edit::Replace {
-                    at: at(&["tool", "items"]),
-                    value: Value::List(vec![map([("id", text("ruff"))])]),
-                }],
+                &Changes::default().replace(
+                    at(&["tool", "items"]),
+                    Value::List(vec![map([("id", text("ruff"))])])
+                ),
             ),
             r#"[tool]
 x = 1
@@ -1490,10 +1434,7 @@ id = "ruff"
         assert_eq!(
             edited(
                 source,
-                &[Edit::Replace {
-                    at: at(&["tool", "items"]),
-                    value: Value::List(vec![text("a")]),
-                }],
+                &Changes::default().replace(at(&["tool", "items"]), Value::List(vec![text("a")])),
             ),
             r#"[tool]
 x = 1
@@ -1509,9 +1450,7 @@ items = ["a"]
         assert_eq!(
             edited(
                 "[tool]\n# about gone\ngone = 1\nsub.x = 2\n\n[other]\ny = 2\n",
-                &[Edit::Remove {
-                    at: at(&["tool", "gone"]),
-                }],
+                &Changes::default().remove(at(&["tool", "gone"])),
             ),
             "[tool]\n# about gone\nsub.x = 2\n\n[other]\ny = 2\n",
         );
@@ -1519,29 +1458,31 @@ items = ["a"]
 
     #[test]
     fn edit_moves_the_comment_ending_a_removed_line() {
-        let remove = |keys: &[&str]| Edit::Remove { at: at(keys) };
         assert_eq!(
-            edited("a = 1 # note\nb = 2\n", &[remove(&["a"])]),
+            edited(
+                "a = 1 # note\nb = 2\n",
+                &Changes::default().remove(at(&["a"]))
+            ),
             "# note\nb = 2\n",
         );
         assert_eq!(
             edited(
                 "[s]\nb = 2\na = 1 # note\n\n[t]\nk = 1\n",
-                &[remove(&["s", "a"])]
+                &Changes::default().remove(at(&["s", "a"]))
             ),
             "[s]\nb = 2\n# note\n\n[t]\nk = 1\n",
         );
         assert_eq!(
-            edited("x = 0\n[s]\na = 1 # note\n", &[remove(&["s", "a"])]),
+            edited(
+                "x = 0\n[s]\na = 1 # note\n",
+                &Changes::default().remove(at(&["s", "a"]))
+            ),
             "x = 0\n[s]\n# note\n",
         );
         assert_eq!(
             edited(
                 "[t]\na = 1 # note\nb = 2\n",
-                &[Edit::Replace {
-                    at: at(&["t"]),
-                    value: map([("b", Value::Integer(3))]),
-                }],
+                &Changes::default().replace(at(&["t"]), map([("b", Value::Integer(3))])),
             ),
             "[t]\n# note\nb = 3\n",
         );
@@ -1549,28 +1490,24 @@ items = ["a"]
 
     #[test]
     fn edit_carries_the_comments_of_a_table_replaced_by_a_value() {
-        let replace = |keys: &[&str], value| Edit::Replace {
-            at: at(keys),
-            value,
-        };
         assert_eq!(
             edited(
                 "x = 0\n# about t\n[t] # hdr\nk = 1\n",
-                &[replace(&["t"], Value::Integer(5))]
+                &Changes::default().replace(at(&["t"]), Value::Integer(5))
             ),
             "x = 0\n# about t\nt = 5 # hdr\n",
         );
         assert_eq!(
             edited(
                 "# head\n[[x]]\n# k\nk = 1 # t\n\n# second\n[[x]]\nk = 2\n",
-                &[replace(&["x"], Value::List(Vec::new()))]
+                &Changes::default().replace(at(&["x"]), Value::List(Vec::new()))
             ),
             "# head\n# k\n# t\n# second\nx = []\n",
         );
         assert_eq!(
             edited(
                 "[[x]]\n# k\nk = 1 # t\n",
-                &[replace(&["x"], Value::List(vec![Value::Integer(1)]))]
+                &Changes::default().replace(at(&["x"]), Value::List(vec![Value::Integer(1)]))
             ),
             "# k\n# t\nx = [1]\n",
         );

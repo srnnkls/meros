@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::{Display, Write};
+use std::fmt::{Display, Write as _};
 use std::ops::Range;
 
 use saphyr_parser::{Event, Parser, ScalarStyle, Span, StrInput, Tag};
 
-use super::{Document, Edit, Notes, Step, body, places};
+use super::{Document, Note, Notes, Placed, Step, Write, body, places};
 use crate::comment::Slot;
 use crate::error::{FormatError, YamlFeature};
 use crate::value::Value;
@@ -28,15 +28,12 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Document, FormatError> {
     })
 }
 
-pub(crate) fn edit<'a>(
-    bytes: &[u8],
-    edits: impl IntoIterator<Item = &'a Edit>,
-) -> Result<Vec<u8>, FormatError> {
+pub(super) fn write(bytes: &[u8], writes: &[Write]) -> Result<Vec<u8>, FormatError> {
     let mut text = utf8(bytes)?.to_owned();
-    for edit in edits {
+    for write in writes {
         let root = read(&text)?;
-        let page = Page::new(&text, &root, edit);
-        let changes = page.changes(edit).ok_or(FormatError::UnfitEdit)?;
+        let page = Page::new(&text, &root, write);
+        let changes = page.changes(write).ok_or(FormatError::UnfitEdit)?;
         text = page.with(changes);
     }
     Ok(text.into_bytes())
@@ -892,9 +889,9 @@ struct Page<'text> {
 }
 
 impl<'text> Page<'text> {
-    fn new(text: &'text str, root: &'text Entry, edit: &Edit) -> Self {
+    fn new(text: &'text str, root: &'text Entry, write: &Write) -> Self {
         let line_start = |at: usize| text[..at].rfind('\n').map_or(0, |end| end + 1);
-        let path = held_path(root, edit.at());
+        let path = held_path(root, write.at());
         Self {
             text,
             root,
@@ -966,20 +963,19 @@ impl<'text> Page<'text> {
             .map(|(offset, _)| entry.span.end + offset)
     }
 
-    fn changes(&self, edit: &Edit) -> Option<Vec<Change>> {
+    fn changes(&self, write: &Write) -> Option<Vec<Change>> {
         let root = self.root;
-        match edit {
-            Edit::Replace { at, value } => {
-                let path = path(root, at)?;
-                self.replace(&path, value)
-            }
-            Edit::Create { at, value } => self.create(at, value),
-            Edit::Remove { at } => self.remove(&path(root, at)?),
-            Edit::Uncomment { at, slot, text } => {
+        match write {
+            Write::Set(Placed { at, value }) => self.replace(&path(root, at)?, value),
+            Write::Insert(Placed { at, value }) => self.create(at, value),
+            Write::Remove(at) => self.remove(&path(root, at)?),
+            Write::Uncomment(Note { at, slot, text }) => {
                 Some(self.uncomment(&path(root, at)?, *slot, text))
             }
-            Edit::Comment { at, slot, text } => Some(self.comment(&path(root, at)?, *slot, text)),
-            Edit::Carry { at, slot, text } => Some(
+            Write::Comment(Note { at, slot, text }) => {
+                Some(self.comment(&path(root, at)?, *slot, text))
+            }
+            Write::Carry(Note { at, slot, text }) => Some(
                 places(at, *slot)
                     .filter_map(|(at, slot)| Some(self.comment(&path(root, at)?, slot, text)))
                     .find(|changes| !changes.is_empty())
@@ -1433,7 +1429,7 @@ mod tests {
 
     use crate::comment::Slot;
     use crate::error::{FormatError, YamlFeature};
-    use crate::format::{self, Edit, Format, Notes, Step};
+    use crate::format::{self, Changes, Format, Notes, Step};
     use crate::value::{Datetime, Value};
 
     fn at(keys: &[&str]) -> Vec<Step> {
@@ -1467,8 +1463,8 @@ mod tests {
             .value
     }
 
-    fn edited(source: &str, edits: &[Edit]) -> String {
-        String::from_utf8(format::edit(Format::Yaml, source.as_bytes(), edits).unwrap()).unwrap()
+    fn edited(source: &str, changes: &Changes) -> String {
+        String::from_utf8(format::edit(Format::Yaml, source.as_bytes(), changes).unwrap()).unwrap()
     }
 
     #[test]
@@ -1718,35 +1714,18 @@ hollow:
     fn edit_rebuilds_the_document_changing_only_the_edited_units() {
         let output = edited(
             SOURCE,
-            &[
-                Edit::Replace {
-                    at: at(&["owner"]),
-                    value: text("you"),
-                },
-                Edit::Remove { at: at(&["gone"]) },
-                Edit::Remove {
-                    at: at(&["hollow", "only"]),
-                },
-                Edit::Remove {
-                    at: element(&["listing"], 1),
-                },
-                Edit::Replace {
-                    at: element(&["listing"], 2),
-                    value: text("true"),
-                },
-                Edit::Create {
-                    at: element(&["listing"], 3),
-                    value: Value::Float(2.0),
-                },
-                Edit::Create {
-                    at: at(&["nested", "zed"]),
-                    value: map([("deep", Value::Null), ("empty", Value::List(vec![]))]),
-                },
-                Edit::Create {
-                    at: at(&["fresh", "inner"]),
-                    value: text("# not a comment"),
-                },
-            ],
+            &Changes::default()
+                .replace(at(&["owner"]), text("you"))
+                .remove(at(&["gone"]))
+                .remove(at(&["hollow", "only"]))
+                .remove(element(&["listing"], 1))
+                .replace(element(&["listing"], 2), text("true"))
+                .create(element(&["listing"], 3), Value::Float(2.0))
+                .create(
+                    at(&["nested", "zed"]),
+                    map([("deep", Value::Null), ("empty", Value::List(vec![]))]),
+                )
+                .create(at(&["fresh", "inner"]), text("# not a comment")),
         );
         assert_eq!(
             parsed(&output),
@@ -1792,26 +1771,17 @@ hollow:
             );
         }
 
-        let created = [Edit::Create {
-            at: at(&["a", "b"]),
-            value: Value::Integer(1),
-        }];
+        let created = Changes::default().create(at(&["a", "b"]), Value::Integer(1));
         assert_eq!(
             parsed(&edited("", &created)),
             map([("a", map([("b", Value::Integer(1))]))])
         );
         for unfit in [
-            Edit::Replace {
-                at: at(&["missing", "x"]),
-                value: Value::Integer(1),
-            },
-            Edit::Create {
-                at: at(&["alpha", "x"]),
-                value: Value::Integer(1),
-            },
+            Changes::default().replace(at(&["missing", "x"]), Value::Integer(1)),
+            Changes::default().create(at(&["alpha", "x"]), Value::Integer(1)),
         ] {
             assert_eq!(
-                format::edit(Format::Yaml, SOURCE.as_bytes(), &[unfit]),
+                format::edit(Format::Yaml, SOURCE.as_bytes(), &unfit),
                 Err(FormatError::UnfitEdit),
             );
         }
@@ -1822,13 +1792,9 @@ hollow:
         assert_eq!(
             edited(
                 "404: x\n0x1A: y\n~: z\ntrue: w\nresponses:\n  404: missing\ngone: 1\n",
-                &[
-                    Edit::Remove { at: at(&["gone"]) },
-                    Edit::Create {
-                        at: at(&["responses", "500"]),
-                        value: text("failed"),
-                    },
-                ],
+                &Changes::default()
+                    .remove(at(&["gone"]))
+                    .create(at(&["responses", "500"]), text("failed")),
             ),
             "404: x\n0x1A: y\n~: z\ntrue: w\nresponses:\n  404: missing\n  \"500\": failed\n",
         );
@@ -1836,10 +1802,7 @@ hollow:
 
     #[test]
     fn edit_keeps_comments_trailing_quoted_scalars() {
-        let created = [Edit::Create {
-            at: at(&["zz"]),
-            value: text("new"),
-        }];
+        let created = Changes::default().create(at(&["zz"]), text("new"));
         for (source, expected) in [
             ("b: \"q\" # y\n", "b: \"q\" # y\nzz: new\n"),
             ("b: 'q' # y\n", "b: 'q' # y\nzz: new\n"),
@@ -1866,10 +1829,7 @@ hollow:
         assert_eq!(
             edited(
                 "jobs:\n  gate:\n    steps:\n      # check out\n      - uses: actions/checkout@aaa # v4.3.0\n      - run: old # old step\n",
-                &[Edit::Replace {
-                    at: at(&["jobs", "gate", "steps"]),
-                    value: steps,
-                }],
+                &Changes::default().replace(at(&["jobs", "gate", "steps"]), steps),
             ),
             "jobs:\n  gate:\n    steps:\n      # check out\n      - uses: actions/checkout@bbb # v4.3.0\n      - run: new # old step\n      - run: extra\n",
         );
@@ -1877,10 +1837,10 @@ hollow:
         assert_eq!(
             edited(
                 "server:\n  # the port\n  port: 80\n  # legacy\n  old: true\n",
-                &[Edit::Replace {
-                    at: at(&["server"]),
-                    value: map([("port", Value::Integer(81)), ("host", text("x"))]),
-                }],
+                &Changes::default().replace(
+                    at(&["server"]),
+                    map([("port", Value::Integer(81)), ("host", text("x"))])
+                ),
             ),
             "server:\n  # the port\n  port: 81\n  # legacy\n  host: x\n",
         );
@@ -1888,10 +1848,7 @@ hollow:
         assert_eq!(
             edited(
                 "l:\n  - a # pin a\n  - b # pin b\n",
-                &[Edit::Replace {
-                    at: at(&["l"]),
-                    value: Value::List(vec![text("b"), text("a")]),
-                }],
+                &Changes::default().replace(at(&["l"]), Value::List(vec![text("b"), text("a")])),
             ),
             "l:\n  - b # pin b\n  - a # pin a\n",
         );
@@ -1899,10 +1856,7 @@ hollow:
         assert_eq!(
             edited(
                 "l:\n  - a # pin a\nz: 1\n",
-                &[Edit::Replace {
-                    at: at(&["l"]),
-                    value: text("flat"),
-                }],
+                &Changes::default().replace(at(&["l"]), text("flat")),
             ),
             "# pin a\nl: flat\nz: 1\n",
         );
@@ -1943,37 +1897,29 @@ hollow:
     #[test]
     fn edit_takes_out_and_puts_in_comments_beside_values() {
         let uses = [element(&["steps"], 0), at(&["uses"])].concat();
-        let comment = |at: &[Step], slot, text: &str| Edit::Comment {
-            at: at.to_vec(),
-            slot,
-            text: text.to_owned(),
-        };
-        let uncomment = |at: &[Step], slot, text: &str| Edit::Uncomment {
-            at: at.to_vec(),
-            slot,
-            text: text.to_owned(),
-        };
         let source = "steps:\n  # mine\n  - uses: a@1 # v1\n";
         assert_eq!(
             edited(
                 source,
-                &[
-                    uncomment(&uses, Slot::Trailing, "v1"),
-                    comment(&uses, Slot::Trailing, "v2"),
-                    comment(&element(&["steps"], 0), Slot::Above, "check out"),
-                ],
+                &Changes::default()
+                    .uncomment(uses.clone(), Slot::Trailing, "v1")
+                    .comment(uses.clone(), Slot::Trailing, "v2")
+                    .comment(element(&["steps"], 0), Slot::Above, "check out"),
             ),
             "steps:\n  # mine\n  # check out\n  - uses: a@1 # v2\n",
         );
         assert_eq!(
-            edited(source, &[comment(&uses, Slot::Trailing, "v2")]),
+            edited(
+                source,
+                &Changes::default().comment(uses.clone(), Slot::Trailing, "v2")
+            ),
             source,
             "a held trailing comment stays",
         );
         assert_eq!(
             edited(
                 source,
-                &[uncomment(&element(&["steps"], 0), Slot::Above, "mine")]
+                &Changes::default().uncomment(element(&["steps"], 0), Slot::Above, "mine")
             ),
             "steps:\n  - uses: a@1 # v1\n",
         );
@@ -1998,10 +1944,7 @@ hollow:
 
     #[test]
     fn edit_keeps_the_source_text_of_untouched_scalars() {
-        let created = [Edit::Create {
-            at: at(&["zz"]),
-            value: text("new"),
-        }];
+        let created = Changes::default().create(at(&["zz"]), text("new"));
         for (source, expected) in [
             ("on: yes\nn: 1_000\n", "on: yes\nn: 1_000\nzz: new\n"),
             (
@@ -2031,25 +1974,13 @@ hollow:
         assert_eq!(
             edited(
                 "m:\n  a: 'x'\n  b: |\n    text\n",
-                &[Edit::Replace {
-                    at: at(&["m"]),
-                    value: map([("a", text("x")), ("b", text("text\n")), ("c", text("new"))]),
-                }],
+                &Changes::default().replace(
+                    at(&["m"]),
+                    map([("a", text("x")), ("b", text("text\n")), ("c", text("new"))])
+                ),
             ),
             "m:\n  a: 'x'\n  b: |\n    text\n  c: new\n",
         );
-    }
-
-    fn create(at: Vec<Step>, value: Value) -> Edit {
-        Edit::Create { at, value }
-    }
-
-    fn replace(at: Vec<Step>, value: Value) -> Edit {
-        Edit::Replace { at, value }
-    }
-
-    fn remove(at: Vec<Step>) -> Edit {
-        Edit::Remove { at }
     }
 
     #[test]
@@ -2088,18 +2019,17 @@ jobs:
         };
         let written = edited(
             source,
-            &[
-                replace(steps(0, "uses"), text("actions/checkout@bbb")),
-                create(element(&["on", "push", "branches"], 2), text("next")),
-                create(
+            &Changes::default()
+                .replace(steps(0, "uses"), text("actions/checkout@bbb"))
+                .create(element(&["on", "push", "branches"], 2), text("next"))
+                .create(
                     at(&["jobs", "gate", "permissions", "contents"]),
                     text("read"),
-                ),
-                create(
+                )
+                .create(
                     at(&["jobs", "docs", "needs"]),
                     Value::List(vec![text("gate")]),
                 ),
-            ],
         );
         assert_eq!(
             written,
@@ -2114,7 +2044,10 @@ jobs:
 "
         );
         assert_eq!(
-            edited(&source.replace('\n', "\r\n"), &[remove(at(&["name"]))]),
+            edited(
+                &source.replace('\n', "\r\n"),
+                &Changes::default().remove(at(&["name"]))
+            ),
             source.replace("name:   \"CI\"\n", "").replace('\n', "\r\n"),
         );
     }
@@ -2123,103 +2056,115 @@ jobs:
     fn edit_takes_every_form_yaml_writes_an_entry_in() {
         let one = || Value::Integer(1);
         let inner = |key: &str| [element(&["a"], 0), at(&[key])].concat();
-        let comment = |at, slot| Edit::Comment {
-            at,
-            slot,
-            text: "c".to_owned(),
-        };
-        for (source, edits, written) in [
+        for (source, changes, written) in [
             (
                 "? a\n: b # x\nc: 1\n",
-                vec![replace(at(&["a"]), one())],
+                Changes::default().replace(at(&["a"]), one()),
                 "a: 1 # x\nc: 1\n",
             ),
             (
                 "? a\n: b # x\nc: 1\n",
-                vec![remove(at(&["a"]))],
+                Changes::default().remove(at(&["a"])),
                 "# x\nc: 1\n",
             ),
-            ("? a\n", vec![replace(at(&["a"]), one())], "a: 1\n"),
+            (
+                "? a\n",
+                Changes::default().replace(at(&["a"]), one()),
+                "a: 1\n",
+            ),
             (
                 "a:\nb:   # x\nc:\n",
-                vec![
-                    replace(at(&["b"]), one()),
-                    replace(at(&["c"]), Value::List(vec![one()])),
-                    remove(at(&["a"])),
-                ],
+                Changes::default()
+                    .replace(at(&["b"]), one())
+                    .replace(at(&["c"]), Value::List(vec![one()]))
+                    .remove(at(&["a"])),
                 "b: 1   # x\nc:\n  - 1\n",
             ),
             (
                 "a: {b, c: }\n",
-                vec![
-                    replace(at(&["a", "b"]), one()),
-                    replace(at(&["a", "c"]), one()),
-                ],
+                Changes::default()
+                    .replace(at(&["a", "b"]), one())
+                    .replace(at(&["a", "c"]), one()),
                 "a: {b: 1, c: 1 }\n",
             ),
             (
                 "a: [b: 1, c]\n",
-                vec![create(inner("d"), one())],
+                Changes::default().create(inner("d"), one()),
                 "a: [{b: 1, d: 1}, c]\n",
             ),
             (
                 "a: [ # x\n  ]\n",
-                vec![create(element(&["a"], 0), one())],
+                Changes::default().create(element(&["a"], 0), one()),
                 "a: [ # x\n  1]\n",
             ),
-            ("{}\n", vec![create(at(&["b"]), one())], "b: 1\n"),
+            (
+                "{}\n",
+                Changes::default().create(at(&["b"]), one()),
+                "b: 1\n",
+            ),
             (
                 "a: 1\n...\n",
-                vec![create(at(&["b"]), one())],
+                Changes::default().create(at(&["b"]), one()),
                 "a: 1\nb: 1\n...\n",
             ),
             (
                 "a: |\n  x",
-                vec![create(at(&["b"]), one())],
+                Changes::default().create(at(&["b"]), one()),
                 "a: |\n  x\nb: 1\n",
             ),
             (
                 "a: |\n  x\n\n\nb: >- # y\n  t\n",
-                vec![replace(at(&["a"]), one()), replace(at(&["b"]), one())],
+                Changes::default()
+                    .replace(at(&["a"]), one())
+                    .replace(at(&["b"]), one()),
                 "a: 1\n\n\nb: 1 # y\n",
             ),
             (
                 "a: \"x\n  y\" # z\n",
-                vec![replace(at(&["a"]), Value::List(vec![one()]))],
+                Changes::default().replace(at(&["a"]), Value::List(vec![one()])),
                 "a: # z\n  - 1\n",
             ),
+        ] {
+            assert_eq!(edited(source, &changes), written, "{source}");
+        }
+    }
+
+    #[test]
+    fn edit_changes_the_first_and_only_entry_of_a_table() {
+        let inner = |key: &str| [element(&["a"], 0), at(&[key])].concat();
+        for (source, changes, written) in [
             (
                 "a:\n  - b: 1\n    c: 2\n",
-                vec![comment(inner("b"), Slot::Above)],
+                Changes::default().comment(inner("b"), Slot::Above, "c"),
                 "a:\n  -\n    # c\n    b: 1\n    c: 2\n",
             ),
             (
                 "a:\n  - b: 1\n    c: 2\n",
-                vec![comment(element(&["a"], 0), Slot::Trailing)],
+                Changes::default().comment(element(&["a"], 0), Slot::Trailing, "c"),
                 "a:\n  - # c\n    b: 1\n    c: 2\n",
             ),
             (
                 "a:\n  - b: 1\n    c: 2\n",
-                vec![remove(inner("b"))],
+                Changes::default().remove(inner("b")),
                 "a:\n  - c: 2\n",
             ),
             (
                 "a:\n  - b: 1 # x\n    c: 2\n",
-                vec![remove(inner("b"))],
+                Changes::default().remove(inner("b")),
                 "a:\n  -\n    # x\n    c: 2\n",
             ),
             (
                 "a:\n  - b: 1 # x\n",
-                vec![remove(inner("b"))],
+                Changes::default().remove(inner("b")),
                 "a:\n  - {} # x\n",
             ),
             (
                 "a: # h\n  # y\n  b: 1 # x\nz: 1\n",
-                vec![remove(at(&["a", "b"]))],
+                Changes::default().remove(at(&["a", "b"])),
                 "a: {} # h\n  # y\n  # x\nz: 1\n",
             ),
         ] {
-            assert_eq!(edited(source, &edits), written, "{source}");
+            assert_eq!(edited(source, &changes), written, "{source}");
         }
     }
 }
